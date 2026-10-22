@@ -108,3 +108,16 @@ def test_coincide_con_script_de_sato(x):
     assert np.max(np.abs(mine["tau1_ms"][:k] - sato[:k, 2])) < 1e-3
     assert np.max(np.abs(mine["phi1"][:k] - sato[:k, 3])) < 1e-3
     assert np.max(np.abs(mine["wphi0_ms"][:k] - sato[:k, 4])) < 1e-3
+
+
+def test_tau_e_kato_exponencial():
+    """ACF teórica exp(-tau/a)*cos(2 pi f0 tau): la envolvente cruza 0,1 (-10 dB) en tau = a*ln(10)."""
+    from acfiacf.acf_factors import tau_e_kato
+
+    fs, f0, te = 44100, 500.0, 0.020  # envolvente 10log10 exp(-tau/a) = -10 dB en tau = a*ln(10)
+    a = te / np.log(10)
+    tau = np.arange(int(0.2 * fs)) / fs
+    phi = np.exp(-tau / a) * np.cos(2 * np.pi * f0 * tau)
+    t, n = tau_e_kato(phi, fs, 1 / f0)
+    assert n >= 3
+    assert abs(t - te) / te < 0.03

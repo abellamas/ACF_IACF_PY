@@ -64,11 +64,14 @@ def iacf_factors(tau, phi, max_delay=1e-3, drop=0.1, width_method="interp"):
     IACC y tau_IACC: máximo de phi dentro de |tau| <= max_delay.
     W_IACC: ancho del pico a (1 - drop)*IACC (drop = 0.1: "ancho al 10 %").
       width_method="interp": interpolación lineal en los cruces (como describe el paper AES 2014).
-      width_method="sato":   reproduce el código de Sato: sin interpolar, distancia entre la primera muestra por debajo
-        del umbral a cada lado. Detalles del código original que se replican: (1) la búsqueda del lado derecho
+      width_method="sato":   reproduce el script de Python de Sato (IACF_RMSE_%LSD.py): sin interpolar, distancia entre la
+        primera muestra por debajo del umbral a cada lado. Detalles que se replican: (1) la búsqueda del lado derecho
         arranca UNA muestra antes del pico (ccfplot[t1_lim+index-1:]); (2) el "+-2/fs" que suma está en segundos pero el
-        eje de retardos del script está en ms, o sea que es prácticamente 0 (se replica tal cual). Para picos angostos
-        (ruido de banda ancha) el ancho sale ~0 porque ambos lados encuentran la misma muestra.
+        eje de retardos está en ms, o sea que es prácticamente 0. Para picos angostos (ruido de banda ancha) el ancho
+        sale ~0. OJO: el iacffactor.m original de MATLAB NO tiene el desfase (1); ver "matlab".
+      width_method="matlab": reproduce iacffactor.m (MATLAB original): igual que "sato" pero ambas búsquedas arrancan en
+        el pico. Para picos angostos da 2 muestras (2/fs) en vez de ~0. Verificado ejecutando el código de Sato en
+        MATLAB R2026b (ver docs/validacion_MATLAB.md).
     Devuelve (IACC, tau_IACC [s], W_IACC [s]).
     """
     tau = np.asarray(tau, float)
@@ -85,7 +88,10 @@ def iacf_factors(tau, phi, max_delay=1e-3, drop=0.1, width_method="interp"):
         return iacc, tau[ip], np.nan
     il = int(below_l[-1])  # última muestra a la izquierda del pico bajo el umbral
     ir = ip + int(below_r[0])  # primera muestra a la derecha del pico bajo el umbral
-    if width_method == "sato":
+    if width_method == "matlab":
+        off = 2 / fs / 1000  # idem: "+-2/fs" en segundos sobre un eje en ms (se replica)
+        w = abs((tau[ir] - off) - (tau[il] + off))
+    elif width_method == "sato":
         off = 2 / fs / 1000  # el script suma 2/fs a un eje en ms: efecto despreciable (se replica)
         irs = ip - 1 + int(np.flatnonzero(phi[ip - 1 :] < thr)[0])  # el lado derecho arranca una muestra antes del pico
         w = abs((tau[irs] - off) - (tau[il] + off))

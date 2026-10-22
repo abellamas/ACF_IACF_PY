@@ -46,8 +46,8 @@ def tau1_phi1(phi, fs, mintau1=0.0, maxtau1=0.02, weight=0.01, refine=False):
 def wphi0(phi, fs, level=0.5):
     """Ancho de phi(tau) alrededor del origen: 2 * (retardo al que phi cae por debajo de `level`).
 
-    Interpolación lineal entre las dos muestras que rodean el cruce (Sato usa PCHIP en
-    MATLAB y lineal en Python).
+    Interpolación lineal entre las dos muestras que rodean el cruce. El MATLAB de Sato usa
+    interp1(...,'PCHIP') sobre solo esos dos puntos, que equivale a una recta (verificado en MATLAB).
     """
     phi = np.asarray(phi, float)
     below = np.flatnonzero(phi[1:] < level)
@@ -68,12 +68,13 @@ def regression_points(lg, fs, delta, n_win):
     """Máximos locales de lg = 10log10|phi| en ventanas de ancho delta.
 
     Ventanas [i*delta, (i+1)*delta) para i = 1..n_win (la primera, [0, delta), se omite
-    como en Sato). Devuelve (taus [s], valores [dB]).
+    como en Sato). Los límites se truncan con floor, igual que regpoints.m (con round, algún
+    máximo del borde cambiaba de ventana). Devuelve (taus [s], valores [dB]).
     """
     taus, vals = [], []
     for i in range(1, n_win + 1):
-        lo = int(round(i * delta * fs))
-        hi = int(round((i + 1) * delta * fs))
+        lo = int(np.floor(i * delta * fs))
+        hi = int(np.floor((i + 1) * delta * fs))
         if hi > lg.size or hi <= lo:
             break
         j = lo + int(np.argmax(lg[lo:hi]))
@@ -129,6 +130,48 @@ def tau_e(phi, fs, phi1):
     return best
 
 
+def tau_e_kato(phi, fs, tau1, db_fit=-5.0, tau_max=0.05):
+    """tau_e por la "parte inicial" de la ACF, según Kato et al. (2006).
+
+    Fuente: Kato, Hirawa, Kawai, Yano & Ando, J. Temporal Des. Arch. Environ. 6(1), 2006, p. 38 y
+    Apéndice C (Fig. C1). Una recta por mínimos cuadrados se ajusta a los picos mayores de
+    10log10|phi| que están en múltiplos del período fundamental, entre la amplitud del primer pico
+    mayor y esa amplitud menos 5 dB, con tau entre 0 y 50 ms; si todos los picos hasta 50 ms están
+    por encima de ese piso, se ajustan todos. tau_e es donde la recta llega a -10 dB. No está en el
+    software de Sato (Sato & Wu 2011 lo describe como "método de Kato" y lo compara con el iterativo).
+
+    Decisiones mías al implementarlo: el "primer pico mayor" es el de tau = 0 (0 dB; así se ve en la
+    Fig. C1), así que el piso es db_fit dB absolutos y el punto (0, 0 dB) entra al ajuste; el pico de
+    cada período es el máximo de phi en k*tau1 +- tau1/2. Devuelve (tau_e [s], n_puntos). Hacen falta
+    >= 2 puntos y pendiente negativa; si no, (nan, n).
+    """
+    phi = np.asarray(phi, float)
+    if not np.isfinite(tau1) or tau1 <= 0:
+        return np.nan, 0
+    per = tau1 * fs
+    taus, vals = [0.0], [0.0]
+    k = 1
+    while True:
+        lo = int(round((k - 0.5) * per))
+        hi = int(round((k + 0.5) * per)) + 1
+        if hi > phi.size or lo < 1:
+            break
+        j = lo + int(np.argmax(phi[lo:hi]))
+        if j / fs > tau_max:
+            break
+        if phi[j] <= 0 or 10 * np.log10(phi[j]) < db_fit:
+            break
+        taus.append(j / fs)
+        vals.append(10 * np.log10(phi[j]))
+        k += 1
+    if len(taus) < 2:
+        return np.nan, len(taus)
+    slope, intercept = np.polyfit(taus, vals, 1)
+    if slope >= 0:
+        return np.nan, len(taus)
+    return (-10 - intercept) / slope, len(taus)
+
+
 def running_acf_parameters(
     x,
     fs,
@@ -144,7 +187,8 @@ def running_acf_parameters(
     """Pipeline completo: filtro A -> correlograma corrido -> factores en cada cuadro.
 
     Devuelve un dict de arrays (un valor por cuadro). Tiempos en ms, igual que la planilla
-    de Sato: time_s, phi0_db, tau1_ms, phi1, wphi0_ms, taue_ms, taue_R, delta_ms.
+    de Sato: time_s, phi0_db, tau1_ms, phi1, wphi0_ms, taue_ms, taue_R, delta_ms; más taue_kato_ms y
+    taue_kato_n (tau_e por el decaimiento inicial, ver tau_e_kato).
     """
     x = np.asarray(x, float)
     if x.ndim == 2:
@@ -152,7 +196,7 @@ def running_acf_parameters(
     y = a_weighting(x, fs) if a_weight else x
     cg = running_nacf(y, fs, int_s=int_s, tmax=tmax, step=step)
     n = cg.phi.shape[0]
-    out = {k: np.full(n, np.nan) for k in ("phi0_db", "tau1_ms", "phi1", "wphi0_ms", "taue_ms", "taue_R", "delta_ms")}
+    out = {k: np.full(n, np.nan) for k in ("phi0_db", "tau1_ms", "phi1", "wphi0_ms", "taue_ms", "taue_R", "delta_ms", "taue_kato_ms", "taue_kato_n")}
     for i in range(n):
         phi = cg.phi[i]
         out["phi0_db"][i] = phi0_db(cg.r0[i])
@@ -164,5 +208,8 @@ def running_acf_parameters(
         out["taue_ms"][i] = te.taue * 1000
         out["taue_R"][i] = te.r
         out["delta_ms"][i] = te.delta * 1000
+        ta, na = tau_e_kato(phi, fs, t1)
+        out["taue_kato_ms"][i] = ta * 1000
+        out["taue_kato_n"][i] = na
     out["time_s"] = cg.t
     return out
