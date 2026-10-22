@@ -124,3 +124,23 @@ El notebook lee solo la frecuencia de muestreo y los bits del archivo (16, 24, 3
 - `scripts/` — generadores (`generar_estimulos.py` regenera los WAV de validación; `construir_notebook_audio.py` regenera el notebook 03); `scripts/matlab/` corre el software de Sato en MATLAB (solo hace falta si tenés MATLAB, ver `docs/validacion_MATLAB.md`)
 - `docs/` — explicación línea por línea del código (en español)
 - `resultados/` — salida del notebook 03 (no se versiona)
+
+---
+
+## Capa para el plan de investigación (rama `fork-acf-iacf`)
+
+Qué se agregó arriba de lo anterior, sin tocarlo. El inventario completo de lo portado y lo que falta está en `docs/inventario_MATLAB_Python.md`.
+
+- `src/acfiacf/point.py`: `analyze_point(estéreo, fs)` calcula la ACF de cada oído y la IACF con ponderación A, ventana de 2 s y paso de 100 ms por defecto,
+  y devuelve cada serie con su resumen (rango y P90 − P10). Con `adaptive=True` usa la ventana de Soeta, 2T = 30 · (τe)min, con paso de 1/4 de 2T.
+  También trae la calibración con el calibrador de 94 dB (`sensitivity_from_calibrator`) y `compare_durations` para comparar un tramo corto con el registro completo.
+- `src/acfiacf/spectrum.py` (centroide espectral) y `wphi0_levels` en `acf_factors.py`: lo que faltaba portar de `spcentroid.m` y de `acffactor2.m`.
+- `scripts/analizar_punto.py`: `python scripts/analizar_punto.py registro.wav --cal-izq cal_izq.wav --cal-der cal_der.wav --adaptativa`
+  deja un CSV y un gráfico en `resultados/`.
+- `tests/test_point.py`: las comprobaciones de la sección 5 del plan (tono de 1 kHz, ruido blanco, misma señal en los dos oídos, oído retrasado 0,5 ms,
+  ruido independiente), el resumen, la ventana adaptativa y la calibración. Corren en unos 30 s con `python -m pytest tests/test_point.py`.
+
+**Decisiones tomadas acá (cambiables).** `width_method="matlab"` por defecto, porque es el programa que se adapta. La ventana adaptativa se acota entre 50 ms y 5 s.
+(τe)min es el mínimo de τe de los dos oídos y se usa una sola ventana para los dos oídos y la IACF. Los cuadros son sólo los completos, como en el resto del paquete.
+
+**Límites.** No hay comparación con valores publicados ni con MATLAB para las funciones nuevas (no hay MATLAB en la notebook). `elcfilter.m` no se portó.

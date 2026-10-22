@@ -213,3 +213,12 @@ def running_acf_parameters(
         out["taue_kato_n"][i] = na
     out["time_s"] = cg.t
     return out
+
+
+def wphi0_levels(phi, fs, levels=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)):
+    """Ancho de phi(tau) alrededor del origen a varios niveles, en ms.
+
+    Es el bloque "for research purpose" de acffactor2.m: para cada nivel, 2 * (retardo al que phi cae
+    por debajo de ese nivel) * 1000. acfGUI.m exporta los niveles 0.1 a 0.4 y 0.6 a 0.9 (el 0.5 es Wphi(0)).
+    """
+    return np.array([wphi0(phi, fs, lv) * 1000 for lv in levels])
