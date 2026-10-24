@@ -1,9 +1,8 @@
 """Lectura de audio independiente de la frecuencia de muestreo y la profundidad de bits.
-
-Sato lee el WAV con scipy.io.wavfile.read, que devuelve los enteros crudos (int16: -32768..32767;
-int32 para 24 y 32 bits; float32 para WAV float). Entonces Phi(0) en dB depende del formato del
-archivo. Acá se lee con soundfile en float64 normalizado a [-1, 1) para cualquier formato, de modo
-que Phi(0) queda en dB re fondo de escala (dBFS) y no depende de los bits. Los demás factores
+Lee el WAV con scipy.io.wavfile.read, que devuelve los enteros crudos (int16: -32768..32767;
+int32 para 24 y 32 bits; float32 para WAV float). Entonces Phi(0) en dB depende del formato del archivo.
+Aca se lee usando soundfile en float64 normalizado a [-1, 1) para cualquier formato, de modo
+que Phi(0) queda en dBFS y no depende de los bits. Los demás factores
 (tau1, phi1, W_phi(0), tau_e) están normalizados y no dependen de la escala.
 """
 from dataclasses import dataclass
@@ -26,7 +25,7 @@ class AudioInfo:
     peak: float  # máximo |x| normalizado
 
 
-def load_audio(path, channel=0, sato_int16_scale=False):
+def load_audio(path, channel=0, int16_scale=False):
     """Devuelve (x, fs, info). x es mono (float64) del canal `channel`.
 
     channel: índice del canal (0 = izquierdo), o "mean" para promediar los canales.
@@ -41,6 +40,6 @@ def load_audio(path, channel=0, sato_int16_scale=False):
         bits = 8
     x = data.mean(axis=1) if channel == "mean" else data[:, int(channel)]
     info = AudioInfo(str(path), int(fs), meta.channels, sub, bits, len(x) / fs, float(np.max(np.abs(x))))
-    if sato_int16_scale:
+    if int16_scale:
         x = x * INT16_FULL_SCALE
     return x, int(fs), info

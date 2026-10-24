@@ -2,7 +2,11 @@
 
 Definición (Sato & Wu 2011, ec. 1 y 2), para una ventana rectangular de duración 2T:
 
+ACF (Función de autocorrelación sin normalizar):
+
     Phi(tau; t, T) = 1/(2T) * integral_0^{2T} p(s) p(s+tau) ds
+
+NACF (Función de autocorrelación normalizada)    
     phi(tau; t, T) = Phi(tau; t, T) / sqrt( Phi(0; t, T) * Phi(0; t+tau, T) )
 
 Acá todo se hace con sumas (sin el factor 1/2T, que se simplifica en el cociente).
@@ -21,8 +25,8 @@ def frame_nacf(frame, fs, int_s, tmax):
     Devuelve (phi, r0): phi con K valores (retardos 0..K-1 muestras) y r0 = Phi(0) sin
     el factor 1/2T (suma de cuadrados en la ventana de integración).
     """
-    n = int(round(int_s * fs))
-    k = int(round(tmax * fs))
+    n = int(round(int_s * fs)) # Muestras de la ventana
+    k = int(round(tmax * fs)) # Muestras de retardo máximo
     x = np.asarray(frame[: n + k], dtype=float)
     if x.size < n + k:
         raise ValueError("el cuadro es más corto que int + tmax")
