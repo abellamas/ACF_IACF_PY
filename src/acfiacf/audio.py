@@ -29,7 +29,7 @@ def load_audio(path, channel=0, int16_scale=False):
     """Devuelve (x, fs, info). x es mono (float64) del canal `channel`.
 
     channel: índice del canal (0 = izquierdo), o "mean" para promediar los canales.
-    sato_int16_scale: si True, multiplica por 32768 para que Phi(0) salga en las mismas
+    int16_scale: si True, multiplica por 32768 para que Phi(0) salga en las mismas
       unidades que el script de Sato con un WAV de 16 bits.
     """
     meta = sf.info(path)

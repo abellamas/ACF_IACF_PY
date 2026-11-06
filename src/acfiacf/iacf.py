@@ -13,11 +13,11 @@ from scipy.fft import irfft, next_fast_len, rfft
 from .filters import a_weighting
 
 
-def frame_iacf(left, right, fs, int_s, max_lag=0.01):
+def frame_iacf(left, right, fs, int_s, max_lag=0.01, remove_mean=True):
     """IACF normalizada de un cuadro para retardos en [-max_lag, +max_lag].
 
     left/right deben tener al menos N + m + 1 muestras (N = round(int_s*fs), m = round(max_lag*fs)).
-    Devuelve (tau [s], phi) con 2m+1 puntos.
+    Devuelve (tau [s], phi) con 2m+1 puntos. remove_mean=False: ver frame_nacf.
     """
     n = int(round(int_s * fs))
     m = int(round(max_lag * fs))
@@ -26,8 +26,9 @@ def frame_iacf(left, right, fs, int_s, max_lag=0.01):
     R = np.asarray(right[: n + k], float)
     if L.size < n + k or R.size < n + k:
         raise ValueError("el cuadro es más corto que int + max_lag")
-    L = L - L.mean()
-    R = R - R.mean()
+    if remove_mean:
+        L = L - L.mean()
+        R = R - R.mean()
     nfft = next_fast_len(n + k)
     fl_t, fr_t = rfft(L[:n], nfft), rfft(R[:n], nfft)
     fl, fr = rfft(L, nfft), rfft(R, nfft)

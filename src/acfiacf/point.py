@@ -22,12 +22,37 @@ SERIES_IACF = ("iacc", "tau_iacc_ms", "wiacc_ms")
 
 # --- calibración ------------------------------------------------------------------------------
 
-def rms_at(x, fs, f=1000.0):
-    """Valor eficaz de la componente de frecuencia f de x (detección sincrónica), en las unidades de x."""
+def rms_at(x, fs, f=1000.0, tolerance=0.03):
+    """Valor eficaz del tono cercano a f en x (detección sincrónica), en las unidades de x.
+
+    La frecuencia exacta se busca dentro de f*(1 +- tolerance). En un registro largo el ancho de banda de la detección es
+    muy angosto (1/duración): un calibrador o un reloj de grabación corridos unas décimas de hertz harían perder nivel si
+    se detectara justo en f, y en cambio el ruido de fondo sigue sin contar.
+    """
     x = np.asarray(x, float)
     t = np.arange(x.size) / fs
-    amp = 2 * np.abs(np.sum(x * np.exp(-2j * np.pi * f * t))) / x.size
-    return amp / np.sqrt(2)
+
+    def amp(fr):
+        return 2 * np.abs(np.sum(x * np.exp(-2j * np.pi * fr * t))) / x.size
+
+    n_fft = 2 ** int(np.ceil(np.log2(4 * x.size)))
+    spec = np.abs(np.fft.rfft(x, n_fft))
+    freqs = np.fft.rfftfreq(n_fft, 1 / fs)
+    band = np.flatnonzero((freqs >= f * (1 - tolerance)) & (freqs <= f * (1 + tolerance)))
+    lo, hi = freqs[band[0]], freqs[band[-1]]
+    if band.size:
+        center = freqs[band[int(np.argmax(spec[band]))]]
+        d = freqs[1] - freqs[0]
+        lo, hi = center - d, center + d
+    golden = (np.sqrt(5) - 1) / 2  # refinamiento por sección áurea alrededor del máximo
+    a, b = lo, hi
+    for _ in range(25):
+        c, e = b - golden * (b - a), a + golden * (b - a)
+        if amp(c) > amp(e):
+            b = e
+        else:
+            a = c
+    return amp((a + b) / 2) / np.sqrt(2)
 
 
 def sensitivity_from_calibrator(x_cal, fs, level_db=94.0, f=1000.0):
@@ -48,14 +73,20 @@ def spl_db(x_pa):
 # --- resumen ----------------------------------------------------------------------------------
 
 def summarize(values):
-    """Resumen de una serie: n, mínimo, máximo, rango, percentiles 10 y 90, P90 - P10 y mediana. Ignora los NaN."""
+    """Resumen de una serie: n, media, mediana, desvío, mínimo, máximo, rango, percentiles 10 y 90 y P90 - P10. Ignora los NaN.
+
+    Son los descriptores de Hermida (2019) más el desvío estándar muestral. P10 y P90 son percentiles comunes (P90 > P10),
+    no niveles excedidos como L10 y L90.
+    """
     v = np.asarray(values, float)
     v = v[np.isfinite(v)]
     if v.size == 0:
-        return dict(n=0, min=np.nan, max=np.nan, range=np.nan, p10=np.nan, p90=np.nan, p90_p10=np.nan, median=np.nan)
+        return dict(n=0, mean=np.nan, median=np.nan, std=np.nan, min=np.nan, max=np.nan, range=np.nan,
+                    p10=np.nan, p90=np.nan, p90_p10=np.nan)
     p10, p90 = np.percentile(v, [10, 90])
-    return dict(n=int(v.size), min=float(v.min()), max=float(v.max()), range=float(v.max() - v.min()),
-                p10=float(p10), p90=float(p90), p90_p10=float(p90 - p10), median=float(np.median(v)))
+    return dict(n=int(v.size), mean=float(v.mean()), median=float(np.median(v)),
+                std=float(v.std(ddof=1)) if v.size > 1 else 0.0, min=float(v.min()), max=float(v.max()),
+                range=float(v.max() - v.min()), p10=float(p10), p90=float(p90), p90_p10=float(p90 - p10))
 
 
 def summarize_series(series, t=None, t_max=None):
@@ -82,9 +113,17 @@ def adaptive_window(taue_min_ms, k=30.0, lo=0.05, hi=5.0):
     return float(np.clip(k * taue_min_ms / 1000.0, lo, hi))
 
 
-def taue_min_ms(series_by_ear):
-    """(tau_e)min [ms]: el mínimo de tau_e entre todos los cuadros válidos de los dos oídos."""
-    vals = np.concatenate([np.asarray(s["taue_ms"], float) for s in series_by_ear.values()])
+def taue_min_ms(series_by_ear, r_min=None):
+    """(tau_e)min [ms]: el mínimo de tau_e de los dos oídos.
+
+    Con r_min se usan sólo los cuadros cuya regresión tiene R >= r_min (hace falta la serie "taue_R"). Sin r_min entran
+    todos, incluidos los cuadros sin regresión, donde tau_e es el primer retardo con phi < 0.1.
+    """
+    vals = []
+    for s in series_by_ear.values():
+        te = np.asarray(s["taue_ms"], float)
+        vals.append(te if r_min is None else te[np.asarray(s["taue_R"], float) >= r_min])
+    vals = np.concatenate(vals)
     vals = vals[np.isfinite(vals) & (vals > 0)]
     return float(vals.min()) if vals.size else np.nan
 

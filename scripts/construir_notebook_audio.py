@@ -78,7 +78,7 @@ from acfiacf.correlogram import running_nacf
 from acfiacf.filters import a_weighting
 from acfiacf.acf_factors import running_acf_parameters, regression_points
 
-x, fs, info = load_audio(RUTA_AUDIO, channel=CANAL, sato_int16_scale=ESCALA_SATO_INT16)
+x, fs, info = load_audio(RUTA_AUDIO, channel=CANAL, int16_scale=ESCALA_SATO_INT16)
 bits = f"{info.bits} bits" if info.bits else f"{info.subtype} (coma flotante)"
 print(f"Archivo : {Path(info.path).name}")
 print(f"fs      : {fs} Hz  ·  formato: {bits}  ·  canales en el archivo: {info.channels}  ·  canal usado: {CANAL}")

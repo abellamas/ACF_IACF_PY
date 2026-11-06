@@ -62,6 +62,8 @@ class TauE(NamedTuple):
     taue: float  # [s]
     r: float  # coeficiente de correlación de la regresión (criterio R > 0.85)
     delta: float  # intervalo Delta con el que se hizo la regresión [s]; 0 si no hubo regresión
+    slope: float = np.nan  # pendiente de la recta [dB/s]; nan si no hubo regresión
+    intercept: float = np.nan  # ordenada al origen de la recta [dB]
 
 
 def regression_points(lg, fs, delta, n_win):
@@ -84,49 +86,66 @@ def regression_points(lg, fs, delta, n_win):
 
 
 def _regression(lg, fs, delta, n_win):
-    """Recta de regresión por los máximos locales, extrapolada hasta -10 dB. Devuelve (taue [s], R)."""
+    """Recta de regresión por los máximos locales, extrapolada hasta -10 dB. Devuelve (taue [s], R, pendiente, ordenada)."""
     taus, vals = regression_points(lg, fs, delta, n_win)
     if len(taus) < 3:
-        return np.nan, np.nan
+        return np.nan, np.nan, np.nan, np.nan
     slope, intercept = np.polyfit(taus, vals, 1)
     r = -np.corrcoef(taus, vals)[0, 1]
     taue = (-10 - intercept) / slope if slope != 0 else np.nan
-    return taue, r
+    return taue, r, slope, intercept
 
 
-def _first_below(phi, fs, level=0.1):
-    idx = np.flatnonzero(phi < level)
+def first_below(phi, fs, level=0.1):
+    """Primer retardo [s] en que phi cae por debajo de `level`: la definición directa de tau_e con level = 0.1."""
+    idx = np.flatnonzero(np.asarray(phi, float) < level)
     return idx[0] / fs if idx.size else np.nan
 
 
-def tau_e(phi, fs, phi1):
-    """tau_e por el método iterativo de Sato & Wu (2011).
+def peak_after_first_zero(phi, fs, search=0.05):
+    """Máximo de phi desde su primer cruce por cero hasta el final: el criterio de calculatetaue.m para hacer regresión.
+
+    No es el phi1 de tau1_phi1, que se busca sólo hasta maxtau1 y con el ponderado exponencial. El primer cruce se busca
+    en los primeros `search` segundos, como en calculatetaue.m. Devuelve nan si no cruza (MATLAB ahí da error).
+    """
+    phi = np.asarray(phi, float)
+    neg = np.flatnonzero(phi[: int(np.floor(search * fs))] < 0)
+    return float(np.max(phi[neg[0]:])) if neg.size else np.nan
+
+
+def tau_e(phi, fs, phi1=None):
+    """tau_e por el método iterativo de Sato & Wu (2011), como calculatetaue.m.
 
     1. Se prueban Delta = 3..10 ms (9 máximos locales) y se elige el de mayor R.
     2. Si R < 0.85, se prueban Delta = 20, 30, 40 y 50 ms (9, 5, 4 y 3 máximos), quedándose
        con el de mayor R.
-    3. Si phi1 <= 0.1, o tau_e < 0, o no se pudo calcular, se toma como tau_e el primer
-       retardo en que phi < 0.1 (Delta = 0, R = 0).
+    3. Si el máximo de phi después del primer cruce por cero es <= 0.1, o tau_e < 0, o no se pudo calcular, se toma
+       como tau_e el primer retardo en que phi < 0.1 (Delta = 0, R = 0). Esos cuadros no son un error: la correlación ya
+       quedó bajo 0.1 y el retardo de la caída es la definición directa de tau_e (el percentil 10 de la envolvente).
+
+    phi1=None usa ese máximo, como MATLAB. Pasar un valor (por ejemplo el phi1 de tau1_phi1) cambia cuándo se hace regresión.
     """
     phi = np.asarray(phi, float)
+    if phi1 is None:
+        phi1 = peak_after_first_zero(phi, fs)
     if not np.isfinite(phi1) or phi1 <= 0.1:
-        return TauE(_first_below(phi, fs), 0.0, 0.0)
+        return TauE(first_below(phi, fs), 0.0, 0.0)
     lg = 10 * np.log10(np.maximum(np.abs(phi), 1e-12))
 
     best = TauE(np.nan, -np.inf, 0.0)
     for ms in range(3, 11):
-        te, r = _regression(lg, fs, ms / 1000, 9)
+        te, r, a, b = _regression(lg, fs, ms / 1000, 9)
         if np.isfinite(r) and r > best.r:
-            best = TauE(te, r, ms / 1000)
+            best = TauE(te, r, ms / 1000, a, b)
     for ms, n_win in ((20, 9), (30, 5), (40, 4), (50, 3)):
         if best.r >= 0.85:
             break
-        te, r = _regression(lg, fs, ms / 1000, n_win)
+        te, r, a, b = _regression(lg, fs, ms / 1000, n_win)
         if np.isfinite(r) and r > best.r:
-            best = TauE(te, r, ms / 1000)
+            best = TauE(te, r, ms / 1000, a, b)
 
     if not np.isfinite(best.taue) or best.taue < 0:
-        return TauE(_first_below(phi, fs), 0.0, 0.0)
+        return TauE(first_below(phi, fs), 0.0, 0.0)
     return best
 
 
@@ -204,7 +223,7 @@ def running_acf_parameters(
         out["tau1_ms"][i] = t1 * 1000
         out["phi1"][i] = p1
         out["wphi0_ms"][i] = wphi0(phi, fs, wphi_level) * 1000
-        te = tau_e(phi, fs, p1)
+        te = tau_e(phi, fs)
         out["taue_ms"][i] = te.taue * 1000
         out["taue_R"][i] = te.r
         out["delta_ms"][i] = te.delta * 1000

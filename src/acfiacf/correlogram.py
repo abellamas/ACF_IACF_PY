@@ -18,19 +18,22 @@ import numpy as np
 from scipy.fft import irfft, next_fast_len, rfft
 
 
-def frame_nacf(frame, fs, int_s, tmax):
+def frame_nacf(frame, fs, int_s, tmax, remove_mean=True):
     """ACF normalizada de un cuadro, por FFT (teorema de Wiener-Khinchin).
 
     `frame` debe tener al menos N + K muestras, con N = round(int_s*fs) y K = round(tmax*fs).
     Devuelve (phi, r0): phi con K valores (retardos 0..K-1 muestras) y r0 = Phi(0) sin
     el factor 1/2T (suma de cuadrados en la ventana de integración).
+    remove_mean=True resta la media del cuadro, como Sato. Con False se usa la señal tal cual,
+    para cuando la media ya se restó una sola vez a toda la señal.
     """
     n = int(round(int_s * fs)) # Muestras de la ventana
     k = int(round(tmax * fs)) # Muestras de retardo máximo
     x = np.asarray(frame[: n + k], dtype=float)
     if x.size < n + k:
         raise ValueError("el cuadro es más corto que int + tmax")
-    x = x - x.mean()
+    if remove_mean:
+        x = x - x.mean()
 
     nfft = next_fast_len(n + k)
     a = rfft(x[:n], nfft)  # copia truncada a la ventana de integración

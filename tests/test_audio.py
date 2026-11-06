@@ -32,7 +32,7 @@ def test_escala_sato(tmp_path):
     p = tmp_path / "t.wav"
     sf.write(p, _tono(44100), 44100, subtype="PCM_24")
     x0, fs, _ = load_audio(p)
-    x1, _, _ = load_audio(p, sato_int16_scale=True)
+    x1, _, _ = load_audio(p, int16_scale=True)
     a = running_acf_parameters(x0, fs, tmax=0.1, step=0.5, a_weight=False)["phi0_db"]
     b = running_acf_parameters(x1, fs, tmax=0.1, step=0.5, a_weight=False)["phi0_db"]
     assert np.allclose(b - a, 20 * np.log10(32768))

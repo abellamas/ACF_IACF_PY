@@ -1,0 +1,618 @@
+"""Análisis completo de una grabación binaural: todos los factores de la ACF y de la IACF, con su variabilidad.
+
+Es la capa que usa la aplicación (`acfiacf.app`). No depende de Qt. Reúne las funciones ya validadas contra el MATLAB de
+Sato (frame_nacf, tau1_phi1, wphi0, tau_e, frame_iacf, iacf_factors) y agrega lo que hace falta para una medición:
+
+    WAV -> calibración -> EQ opcional de los DPA -> ponderación A o Z -> resta de la media -> tramo a analizar ->
+    cuadros móviles -> series de cada factor -> resumen (rango, P90 - P10, ...) -> CSV
+
+Notación de Soeta (2015, ec. 3.2 y 3.3): `s` es el centro de la ventana y 2T su duración. Cada serie trae `start_s`, el
+comienzo de la ventana, que es lo que muestra el software de Sato, y `s_s`, el centro.
+"""
+import csv
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+from .acf_factors import first_below, tau1_phi1, tau_e, tau_e_kato, wphi0
+from .correlogram import frame_nacf
+from .eq import apply_eq
+from .filters import a_weighting
+from .iacf import frame_iacf, iacf_factors
+from .point import P_REF, adaptive_window, sensitivity_from_calibrator, summarize
+
+EARS = ("L", "R")
+MONO = "M"  # clave del único canal de una grabación mono
+STATS = ("n", "mean", "median", "std", "min", "max", "range", "p10", "p90", "p90_p10")
+
+# Parámetros del resumen: clave, símbolo para mostrar, unidad y descripción.
+ACF_PARAMS = (
+    ("level_db", "L", "dB", "Nivel de la ventana"),
+    ("tau1_ms", "τ1", "ms", "Retardo del primer pico mayor"),
+    ("phi1", "φ1", "", "Amplitud del primer pico mayor"),
+    ("wphi0_ms", "Wφ(0)", "ms", "Ancho del pico en el origen"),
+    ("taue_ms", "τe", "ms", "Duración efectiva con el método elegido, todos los cuadros"),
+    ("taue_sato_ms", "τe Sato", "ms", "Método iterativo de Sato y Wu (2011), todos los cuadros"),
+    ("taue_reg_ms", "τe Sato (R ≥ Rmín)", "ms", "Método de Sato y Wu, sólo regresiones con R ≥ Rmín"),
+    ("taue_cross_ms", "τe directo", "ms", "Primer retardo con φ < 0,1 (definición directa)"),
+    ("taue_kato_ms", "τe Kato", "ms", "Método de Kato et al. (2006), sólo cuadros con picos sobre −5 dB; implementación propia, sin referencia de MATLAB"),
+    ("taue_kato_full_ms", "τe Kato + directo", "ms", "Kato et al. (2006) y, en los cuadros sin picos sobre −5 dB, la definición directa"),
+)
+IACF_PARAMS = (
+    ("ll_db", "LL", "dB", "Nivel binaural de la ventana"),
+    ("iacc", "IACC", "", "Máximo de la IACF dentro de ±1 ms"),
+    ("tau_iacc_ms", "τIACC", "ms", "Retardo del máximo de la IACF"),
+    ("wiacc_ms", "WIACC", "ms", "Ancho del pico a 0,9·IACC"),
+)
+
+
+class Cancelled(Exception):
+    """El usuario canceló el análisis."""
+
+
+@dataclass
+class AnalysisConfig:
+    """Parámetros de cálculo. Los valores por defecto son los de Ando (1998) y Hermida (2019): 2 s y 100 ms."""
+
+    int_s: float = 2.0  # 2T de la ACF [s]
+    step_s: float = 0.1  # paso de la ACF [s]
+    tmax_s: float = 0.2  # retardo máximo de la ACF [s]; tau_e necesita 0,2 s
+    iacf_int_s: float | None = None  # 2T de la IACF [s]; None = el de la ACF
+    iacf_step_s: float | None = None  # paso de la IACF [s]; None = el de la ACF
+    weightings: tuple = ("A",)  # "A" y/o "Z"
+    start_s: float = 0.0  # comienzo del tramo a analizar [s]
+    duration_s: float | None = None  # duración del tramo [s]; None = hasta el final
+    mintau1_s: float = 0.0
+    maxtau1_s: float = 0.02
+    wphi_level: float = 0.5
+    max_iad_s: float = 1e-3  # retardo interaural máximo
+    width_method: str = "matlab"  # "matlab" (iacffactor.m, sin interpolar) o "interp"
+    demean: str = "global"  # "global": una vez a toda la señal; "frame": en cada cuadro, como Sato
+    eq_dpa: bool = False  # aplicar el FIR de los DPA 4060
+    r_min: float = 0.85  # R mínimo para contar una regresión de tau_e como buena (Sato y Wu 2011)
+    taue_method: str = "sato"  # "sato": iterativo de Sato y Wu (2011); "kato": Kato et al. (2006) con respaldo directo
+    store_tau_ms: float = 100.0  # retardos que se guardan de cada NACF para los gráficos
+    store_frames: int = 600  # cuadros que se guardan como máximo para los gráficos
+
+
+@dataclass
+class Calibration:
+    """Sensibilidad de cada canal en Pa por unidad del WAV. None = sin calibrar (niveles en dBFS)."""
+
+    sens_l: float
+    sens_r: float
+    level_db: float = 94.0
+    source_l: str = ""
+    source_r: str = ""
+
+    def sens(self, ear):
+        return self.sens_l if ear == "L" else self.sens_r
+
+    @classmethod
+    def from_files(cls, path_l, path_r=None, level_db=94.0, f=1000.0):
+        """Calibración con el tono del calibrador: canal 0 de path_l para L y canal 1 de path_r para R.
+
+        Si la grabación tiene el tono en un solo archivo con los dos canales, se pasa sólo path_l. Un archivo mono usa su
+        único canal, así que con un tono mono la sensibilidad de L y R es la misma.
+        """
+        path_r = path_r or path_l
+        xl, fs_l = sf.read(path_l, always_2d=True, dtype="float64")
+        xr, fs_r = sf.read(path_r, always_2d=True, dtype="float64")
+        return cls(sensitivity_from_calibrator(xl[:, 0], fs_l, level_db, f),
+                   sensitivity_from_calibrator(xr[:, min(1, xr.shape[1] - 1)], fs_r, level_db, f), level_db, str(path_l), str(path_r))
+
+
+@dataclass
+class WeightedResult:
+    """Resultados de una ponderación."""
+
+    weighting: str
+    acf: dict  # {"L": {serie: array}, "R": {...}}; en mono, {"M": {...}}
+    iacf: dict | None  # {serie: array}; None en mono, donde la IACF no existe
+    summary: dict  # {"L": {param: stats}, "R": {...}, "LR": {...}, "IACF": {...}}; en mono, {"M": {...}}
+    counts: dict  # {"L": {"frames", "regression", "good", "direct"}, "R": {...}}; en mono, {"M": {...}}
+    taue_min: dict  # {"all_ms", "good_ms", "2T_all_s", "2T_good_s"}
+    leq_db: dict  # {"L", "R", "LR"}: nivel equivalente del tramo; en mono, {"M"}
+    long_term: dict  # factores con una sola ventana sobre todo el tramo
+    nacf: dict  # {"L": matriz float32 (cuadros guardados, retardos), "R": ...}
+    nacf_frames: np.ndarray  # índices de los cuadros guardados
+    tau_ms: np.ndarray  # eje de retardos de nacf
+    iacf_matrix: np.ndarray | None  # matriz float32 (cuadros guardados, retardos); None en mono
+    iacf_frames: np.ndarray | None
+    iacf_tau_ms: np.ndarray | None
+
+
+@dataclass
+class Result:
+    """Resultados de una grabación."""
+
+    path: str
+    name: str
+    place: str
+    fs: int
+    duration_s: float  # duración del archivo
+    segment_s: tuple  # (inicio, fin) del tramo analizado
+    subtype: str
+    recorded_at: str  # fecha y hora del chunk bext, si hay
+    config: AnalysisConfig
+    calibrated: bool
+    level_unit: str  # "dB" o "dBFS"
+    envelope_t: np.ndarray  # eje de tiempo de la envolvente [s]
+    envelope: dict  # {"L": (mínimos, máximos), "R": (...)} en Pa o en unidades del WAV; en mono, {"M": (...)}
+    by_weighting: dict = field(default_factory=dict)
+    warnings: list = field(default_factory=list)
+    ears: tuple = EARS  # canales analizados: ("L", "R") o, en mono, ("M",)
+
+    @property
+    def mono(self):
+        return self.ears == (MONO,)
+
+
+def recording_time(path):
+    """Fecha y hora de inicio de la grabación según el chunk bext del WAV, o cadena vacía si no lo tiene."""
+    try:
+        with open(path, "rb") as h:
+            head = h.read(1 << 16)
+        i = head.find(b"bext")
+        if i < 0:
+            return ""
+        d = head[i + 8 :]
+        return (d[320:330] + b" " + d[330:338]).decode("latin1").strip()
+    except OSError:
+        return ""
+
+
+def _frame_starts(n_samples, length, hop):
+    if n_samples < length:
+        return np.empty(0, dtype=int)
+    return np.arange(0, n_samples - length + 1, hop, dtype=int)
+
+
+def _stored(n, maximum):
+    return np.unique(np.linspace(0, n - 1, maximum).round().astype(int)) if n > maximum else np.arange(n)
+
+
+def _level(energy_sum, n, unit_ref):
+    """Nivel [dB] del valor cuadrático medio. unit_ref = P_REF con calibración, 1 sin calibrar (dBFS)."""
+    mean_sq = energy_sum / n
+    return 10 * np.log10(mean_sq / unit_ref**2) if mean_sq > 0 else np.nan
+
+
+def _acf_series(y, fs, cfg, ref, progress, cancel):
+    """Series de la ACF de un canal (y ya filtrado). Devuelve (series, matriz guardada, índices, eje de retardos [ms])."""
+    n = int(round(cfg.int_s * fs))
+    k = int(round(cfg.tmax_s * fs))
+    hop = int(round(cfg.step_s * fs))
+    starts = _frame_starts(y.size, n + k, hop)
+    if starts.size == 0:
+        raise ValueError(f"el tramo dura {y.size / fs:.2f} s y hace falta al menos {cfg.int_s + cfg.tmax_s:.2f} s (2T + τmax)")
+    keys = ("level_db", "phi0_db", "tau1_ms", "phi1", "wphi0_ms", "taue_ms", "taue_R", "delta_ms", "taue_slope", "taue_intercept",
+            "taue_cross_ms", "taue_kato_ms")
+    out = {key: np.full(starts.size, np.nan) for key in keys}
+    keep = _stored(starts.size, cfg.store_frames)
+    keep_set = {int(v): i for i, v in enumerate(keep)}
+    n_tau = min(k, int(round(cfg.store_tau_ms * 1e-3 * fs)))
+    stored = np.empty((keep.size, n_tau), dtype=np.float32)
+    remove = cfg.demean == "frame"
+    for i, s in enumerate(starts):
+        if cancel and cancel():
+            raise Cancelled
+        phi, r0 = frame_nacf(y[s : s + n + k], fs, cfg.int_s, cfg.tmax_s, remove_mean=remove)
+        out["phi0_db"][i] = 10 * np.log10(r0) if r0 > 0 else np.nan
+        out["level_db"][i] = _level(r0, n, ref)
+        t1, p1 = tau1_phi1(phi, fs, cfg.mintau1_s, cfg.maxtau1_s)
+        out["tau1_ms"][i], out["phi1"][i] = t1 * 1000, p1
+        out["wphi0_ms"][i] = wphi0(phi, fs, cfg.wphi_level) * 1000
+        te = tau_e(phi, fs)
+        out["taue_ms"][i], out["taue_R"][i], out["delta_ms"][i] = te.taue * 1000, te.r, te.delta * 1000
+        out["taue_slope"][i], out["taue_intercept"][i] = te.slope, te.intercept
+        out["taue_cross_ms"][i] = first_below(phi, fs) * 1000
+        out["taue_kato_ms"][i] = tau_e_kato(phi, fs, t1)[0] * 1000
+        if i in keep_set:
+            stored[keep_set[i]] = phi[:n_tau]
+        if progress and (i % 16 == 0 or i == starts.size - 1):
+            progress((i + 1) / starts.size)
+    out["taue_sato_ms"] = out["taue_ms"].copy()
+    out["taue_reg_ms"] = np.where(out["taue_R"] >= cfg.r_min, out["taue_sato_ms"], np.nan)
+    out["taue_kato_full_ms"] = np.where(np.isfinite(out["taue_kato_ms"]), out["taue_kato_ms"], out["taue_cross_ms"])
+    if cfg.taue_method == "kato":
+        out["taue_ms"] = out["taue_kato_full_ms"].copy()
+    elif cfg.taue_method != "sato":
+        raise ValueError(f"método de τe desconocido: {cfg.taue_method}")
+    out["start_s"] = starts / fs
+    out["s_s"] = starts / fs + cfg.int_s / 2
+    return out, stored, keep, np.arange(n_tau) / fs * 1000
+
+
+def _iacf_series(yl, yr, fs, cfg, ref_l, ref_r, progress, cancel):
+    """Series de la IACF. La energía de cada oído se refiere a su canal (yl e yr ya están en Pa si hay calibración)."""
+    int_s = cfg.iacf_int_s or cfg.int_s
+    step = cfg.iacf_step_s or cfg.step_s
+    n = int(round(int_s * fs))
+    m = int(round(0.01 * fs))
+    hop = int(round(step * fs))
+    length = n + m + 1
+    starts = _frame_starts(yl.size, length, hop)
+    if starts.size == 0:
+        raise ValueError(f"el tramo dura {yl.size / fs:.2f} s y hace falta al menos {int_s + 0.01:.2f} s para la IACF")
+    out = {key: np.full(starts.size, np.nan) for key in ("iacc", "tau_iacc_ms", "wiacc_ms", "ll_db", "iacf_min")}
+    keep = _stored(starts.size, cfg.store_frames)
+    keep_set = {int(v): i for i, v in enumerate(keep)}
+    stored = np.full((keep.size, 2 * m + 1), np.nan, dtype=np.float32)  # un cuadro en silencio queda sin valores
+    remove = cfg.demean == "frame"
+    tau = None
+    for i, s in enumerate(starts):
+        if cancel and cancel():
+            raise Cancelled
+        wl, wr = yl[s : s + length], yr[s : s + length]
+        tau, phi = frame_iacf(wl, wr, fs, int_s, remove_mean=remove)
+        if np.all(np.isnan(phi)):
+            continue
+        iacc, t, w = iacf_factors(tau, phi, cfg.max_iad_s, width_method=cfg.width_method)
+        out["iacc"][i], out["tau_iacc_ms"][i], out["wiacc_ms"][i] = iacc, t * 1000, w * 1000
+        # Mínimo dentro de +-1 ms: la ec. 3.9 de Soeta pide |phi|max y Sato usa el máximo con signo; así se ve si difieren.
+        inside = np.abs(tau) <= cfg.max_iad_s + 0.5 / fs
+        out["iacf_min"][i] = float(np.min(phi[inside]))
+        el = wl[:n] - wl[:n].mean() if remove else wl[:n]
+        er = wr[:n] - wr[:n].mean() if remove else wr[:n]
+        # Nivel binaural (Soeta, ec. 3.4): media geométrica de las energías de los dos oídos
+        out["ll_db"][i] = 0.5 * (_level(np.dot(el, el), n, ref_l) + _level(np.dot(er, er), n, ref_r))
+        if i in keep_set:
+            stored[keep_set[i]] = phi
+        if progress and (i % 16 == 0 or i == starts.size - 1):
+            progress((i + 1) / starts.size)
+    out["start_s"] = starts / fs
+    out["s_s"] = starts / fs + int_s / 2
+    return out, stored, keep, tau * 1000
+
+
+def _long_term(y, fs, cfg, remove):
+    """Factores de la ACF con una sola ventana que abarca todo el tramo."""
+    k = int(round(cfg.tmax_s * fs))
+    int_s = (y.size - k) / fs
+    if int_s <= 0:
+        return dict(tau1_ms=np.nan, phi1=np.nan, wphi0_ms=np.nan, taue_ms=np.nan, taue_R=np.nan)
+    phi, _ = frame_nacf(y, fs, int_s, cfg.tmax_s, remove_mean=remove)
+    t1, p1 = tau1_phi1(phi, fs, cfg.mintau1_s, cfg.maxtau1_s)
+    te = tau_e(phi, fs)
+    return dict(tau1_ms=t1 * 1000, phi1=p1, wphi0_ms=wphi0(phi, fs, cfg.wphi_level) * 1000, taue_ms=te.taue * 1000, taue_R=te.r)
+
+
+def analyze_recording(path, cfg=None, calibration=None, place="", progress=None, cancel=None):
+    """Analiza un WAV: en estéreo, canal 0 = oído izquierdo y canal 1 = derecho, con ACF e IACF; en mono, sólo ACF.
+
+    progress(fracción 0..1, texto) se llama durante el cálculo; cancel() devuelve True para interrumpir (levanta Cancelled).
+    """
+    cfg = cfg or AnalysisConfig()
+    path = str(path)
+    info = sf.info(path)
+    data, fs = sf.read(path, always_2d=True, dtype="float64")
+    if data.shape[1] > 2:
+        raise ValueError(f"{Path(path).name} tiene {data.shape[1]} canales: se aceptan grabaciones mono o estéreo")
+    mono = data.shape[1] == 1
+    ears = (MONO,) if mono else EARS
+    warnings = []
+    peak = np.max(np.abs(data), axis=0)
+    if np.any(peak >= 0.999):
+        warnings.append("La señal llega al fondo de escala en algún canal: puede estar saturada.")
+    if calibration:
+        if mono and calibration.sens_l != calibration.sens_r:
+            warnings.append("Grabación mono con calibración de dos canales: se usó la sensibilidad del canal izquierdo.")
+        data = data * (calibration.sens_l if mono else np.array([calibration.sens_l, calibration.sens_r]))
+    if cfg.eq_dpa:
+        data = apply_eq(data, fs)
+
+    i0 = int(round(cfg.start_s * fs))
+    i1 = data.shape[0] if cfg.duration_s is None else min(data.shape[0], i0 + int(round(cfg.duration_s * fs)))
+    if i0 >= i1:
+        raise ValueError("el tramo a analizar está fuera del archivo")
+    if cfg.duration_s is not None and (i1 - i0) < int(round(cfg.duration_s * fs)):
+        warnings.append(f"El archivo termina antes: se analizan {(i1 - i0) / fs:.1f} s en lugar de {cfg.duration_s:g} s.")
+
+    bins = min(4000, i1 - i0)
+    edges = np.linspace(i0, i1, bins + 1).astype(int)
+    env = {}
+    for j, ear in enumerate(ears):
+        lo = np.minimum.reduceat(data[:, j], edges[:-1])
+        hi = np.maximum.reduceat(data[:, j], edges[:-1])
+        env[ear] = (lo.astype(np.float32), hi.astype(np.float32))
+
+    result = Result(path=path, name=Path(path).stem, place=place, fs=int(fs), duration_s=data.shape[0] / fs,
+                    segment_s=(i0 / fs, i1 / fs), subtype=info.subtype, recorded_at=recording_time(path), config=cfg,
+                    calibrated=calibration is not None, level_unit="dB" if calibration else "dBFS",
+                    envelope_t=edges[:-1] / fs, envelope=env, warnings=warnings, ears=ears)
+
+    ref = P_REF if calibration else 1.0
+    steps = len(cfg.weightings)
+    for w_i, weighting in enumerate(cfg.weightings):
+        def report(stage, base, span, label):
+            def f(frac):
+                if progress:
+                    progress((w_i + base + span * frac) / steps, f"Ponderación {weighting} · {label}")
+            return f
+
+        y = a_weighting(data, fs) if weighting == "A" else data.copy()
+        if cfg.demean == "global":
+            y = y - y.mean(axis=0)  # una sola vez, sobre toda la señal, antes de recortar ventanas
+        seg = y[i0:i1]
+
+        acf, nacf = {}, {}
+        frames = tau_ms = None
+        for j, ear in enumerate(ears):
+            stage = report("acf", 0.0, 1.0, "ACF") if mono else report("acf", 0.3 * j, 0.3, f"ACF oído {ear}")
+            acf[ear], nacf[ear], frames, tau_ms = _acf_series(seg[:, j], fs, cfg, ref, stage, cancel)
+        iacf = imat = iframes = itau = None
+        if not mono:  # la IACF compara los dos oídos: con un solo canal no existe
+            iacf, imat, iframes, itau = _iacf_series(seg[:, 0], seg[:, 1], fs, cfg, ref, ref, report("iacf", 0.6, 0.4, "IACF"), cancel)
+
+        counts, summary = {}, {ear: {} for ear in ears}
+        for ear in ears:
+            s = acf[ear]
+            counts[ear] = {"frames": int(s["taue_R"].size), "regression": int(np.sum(s["taue_R"] > 0)),
+                           "good": int(np.sum(s["taue_R"] >= cfg.r_min)), "direct": int(np.sum(s["taue_R"] == 0))}
+            for key, *_ in ACF_PARAMS:
+                summary[ear][key] = summarize(s[key])
+        if not mono:
+            summary["LR"], summary["IACF"] = {}, {}
+            for key, *_ in ACF_PARAMS:  # promedio de los dos oídos de cada estadístico
+                summary["LR"][key] = {st: float(np.nanmean([summary["L"][key][st], summary["R"][key][st]]))
+                                      if np.isfinite([summary["L"][key][st], summary["R"][key][st]]).any() else np.nan for st in STATS}
+            for key, *_ in IACF_PARAMS:
+                summary["IACF"][key] = summarize(iacf[key])
+
+        def minimum(selector):
+            vals = np.concatenate([selector(acf[ear]) for ear in ears])
+            vals = vals[np.isfinite(vals) & (vals > 0)]
+            return float(vals.min()) if vals.size else np.nan
+
+        all_min = minimum(lambda s: s["taue_ms"])
+        good_min = minimum(lambda s: s["taue_reg_ms"])
+        taue_min = {"all_ms": all_min, "good_ms": good_min,
+                    "2T_all_s": 30 * all_min / 1000 if np.isfinite(all_min) else np.nan,
+                    "2T_good_s": 30 * good_min / 1000 if np.isfinite(good_min) else np.nan}
+
+        n_seg = i1 - i0
+        leq = {ear: _level(float(np.dot(seg[:, j], seg[:, j])), n_seg, ref) for j, ear in enumerate(ears)}
+        if not mono:
+            leq["LR"] = 0.5 * (leq["L"] + leq["R"])
+
+        remove = cfg.demean == "frame"
+        long_term = {ear: _long_term(seg[:, j], fs, cfg, remove) for j, ear in enumerate(ears)}
+        m = int(round(0.01 * fs))
+        int_lt = (n_seg - m - 1) / fs
+        if int_lt > 0 and not mono:
+            lt_tau, lt_phi = frame_iacf(seg[:, 0], seg[:, 1], fs, int_lt, remove_mean=remove)
+            c, t, wd = iacf_factors(lt_tau, lt_phi, cfg.max_iad_s, width_method=cfg.width_method)
+            long_term["IACF"] = dict(iacc=c, tau_iacc_ms=t * 1000, wiacc_ms=wd * 1000)
+
+        result.by_weighting[weighting] = WeightedResult(
+            weighting=weighting, acf=acf, iacf=iacf, summary=summary, counts=counts, taue_min=taue_min, leq_db=leq,
+            long_term=long_term, nacf=nacf, nacf_frames=frames, tau_ms=tau_ms, iacf_matrix=imat, iacf_frames=iframes,
+            iacf_tau_ms=itau)
+    if progress:
+        progress(1.0, "Listo")
+    return result
+
+
+def recommended_window(taue_min_ms, k=30.0):
+    """(2T)r de Soeta (2015, ec. 3.6), acotada como en point.adaptive_window."""
+    return adaptive_window(taue_min_ms, k)
+
+
+# --- tablas y exportación ---------------------------------------------------------------------
+
+def summary_rows(result):
+    """Filas del resumen: una por grabación, ponderación, canal y parámetro, con todos los estadísticos."""
+    rows = []
+    if result.mono:
+        groups = ((MONO, "ACF, canal único", ACF_PARAMS),)
+    else:
+        groups = (("L", "ACF, oído izquierdo", ACF_PARAMS), ("R", "ACF, oído derecho", ACF_PARAMS),
+                  ("LR", "ACF, promedio L y R", ACF_PARAMS), ("IACF", "IACF", IACF_PARAMS))
+    for weighting, wr in result.by_weighting.items():
+        for group, label, params in groups:
+            for key, symbol, unit, _ in params:
+                stats = wr.summary[group][key]
+                u = result.level_unit if unit == "dB" else unit
+                rows.append(dict(medicion=result.name, lugar=result.place, ponderacion=weighting, canal=group, grupo=label,
+                                 parametro=key, simbolo=symbol, unidad=u, **{st: stats[st] for st in STATS}))
+    return rows
+
+
+def write_summary_csv(results, path):
+    """Resumen en formato largo: una fila por medición, ponderación, canal y parámetro."""
+    rows = [row for r in results for row in summary_rows(r)]
+    if not rows:
+        raise ValueError("no hay resultados para exportar")
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        for row in rows:
+            w.writerow({k: _fmt(v) for k, v in row.items()})
+
+
+def _wide_table(results):
+    """Tabla ancha: (columnas, registros), una fila por medición. Columna: ponderación_canal_parámetro_estadístico."""
+    records, columns = [], ["medicion", "lugar", "archivo", "inicio_s", "fin_s"]
+    for r in results:
+        rec = dict(medicion=r.name, lugar=r.place, archivo=Path(r.path).name, inicio_s=r.segment_s[0], fin_s=r.segment_s[1])
+        for row in summary_rows(r):
+            for st in STATS:
+                col = f"{row['ponderacion']}_{row['canal']}_{row['parametro']}_{st}"
+                rec[col] = row[st]
+                if col not in columns:
+                    columns.append(col)
+        for weighting, wr in r.by_weighting.items():
+            for k, v in wr.leq_db.items():
+                col = f"{weighting}_{k}_Leq"
+                rec[col] = v
+                if col not in columns:
+                    columns.append(col)
+            for k, v in wr.taue_min.items():
+                col = f"{weighting}_taue_min_{k}"
+                rec[col] = v
+                if col not in columns:
+                    columns.append(col)
+        records.append(rec)
+    return columns, records
+
+
+def write_wide_csv(results, path):
+    """Resumen en formato ancho, una fila por medición (para JASP)."""
+    columns, records = _wide_table(results)
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=columns)
+        w.writeheader()
+        for rec in records:
+            w.writerow({k: _fmt(v) for k, v in rec.items()})
+
+
+def _series_table(wr):
+    """Series cuadro por cuadro de una ponderación: (columnas, arrays por columna)."""
+    n = max(*(s["s_s"].size for s in wr.acf.values()), wr.iacf["s_s"].size if wr.iacf else 0)
+    columns, data = ["cuadro"], [np.arange(n)]
+    for ear in wr.acf:
+        for key in ("start_s", "s_s", "level_db", "phi0_db", "tau1_ms", "phi1", "wphi0_ms", "taue_ms", "taue_sato_ms", "taue_R",
+                    "delta_ms", "taue_cross_ms", "taue_kato_ms", "taue_kato_full_ms"):
+            columns.append(f"{ear}_{key}")
+            data.append(_pad(wr.acf[ear][key], n))
+    if wr.iacf:
+        for key in ("start_s", "s_s", "ll_db", "iacc", "tau_iacc_ms", "wiacc_ms"):
+            columns.append(f"IACF_{key}")
+            data.append(_pad(wr.iacf[key], n))
+    return columns, data
+
+
+def write_series_csv(result, folder):
+    """Series cuadro por cuadro de una grabación: un CSV por ponderación. Devuelve las rutas."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for weighting, wr in result.by_weighting.items():
+        path = folder / f"{result.name}_{weighting}_series.csv"
+        columns, data = _series_table(wr)
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            w.writerow(columns)
+            for row in zip(*data):
+                w.writerow([_fmt(v) for v in row])
+        paths.append(path)
+    return paths
+
+
+def write_excel(results, path, include_series=True):
+    """Libro de Excel (.xlsx) con los números como números.
+
+    Hojas: "Resumen" (una fila por medición, ponderación, canal y parámetro), "Por medición" (una fila por medición,
+    para JASP), "Datos" (archivo, tramo, parámetros de cálculo, niveles y conteos de tau_e) y, con include_series, una hoja de
+    series cuadro por cuadro por medición y ponderación.
+    """
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    if not results:
+        raise ValueError("no hay resultados para exportar")
+    book = Workbook(write_only=True)
+    head_font = Font(name="Segoe UI", bold=True, size=10)
+    body_font = Font(name="Segoe UI", size=10)
+    head_fill = PatternFill("solid", fgColor="E8E8E5")
+
+    def add_sheet(title, columns, rows, widths=None):
+        ws = book.create_sheet(title)
+        ws.freeze_panes = "A2"
+        for i, col in enumerate(columns):
+            letter = get_column_letter(i + 1)
+            ws.column_dimensions[letter].width = widths[i] if widths else max(11, min(30, len(str(col)) + 2))
+        header = []
+        for col in columns:
+            cell = WriteOnlyCell(ws, value=col)
+            cell.font, cell.fill = head_font, head_fill
+            cell.alignment = Alignment(vertical="center")
+            header.append(cell)
+        ws.append(header)
+        for row in rows:
+            cells = []
+            for value in row:
+                cell = WriteOnlyCell(ws, value=_excel_value(value))
+                cell.font = body_font
+                if isinstance(cell.value, float):
+                    cell.number_format = "0.000"
+                cells.append(cell)
+            ws.append(cells)
+        return ws
+
+    rows = [row for r in results for row in summary_rows(r)]
+    columns = list(rows[0].keys())
+    add_sheet("Resumen", columns, ([row[c] for c in columns] for row in rows))
+
+    columns, records = _wide_table(results)
+    add_sheet("Por medición", columns, ([rec.get(c) for c in columns] for rec in records))
+
+    add_sheet("Datos", ["medicion", "dato", "valor"], _data_rows(results), widths=[18, 34, 46])
+
+    if include_series:
+        used = set()
+        for r in results:
+            for weighting, wr in r.by_weighting.items():
+                columns, data = _series_table(wr)
+                add_sheet(_sheet_name(f"{r.name} {weighting}", used), columns, zip(*data))
+    book.save(path)
+
+
+def _data_rows(results):
+    """Filas de la hoja de datos: lo necesario para saber de dónde sale cada resultado."""
+    rows = []
+    for r in results:
+        base = [("archivo", Path(r.path).name), ("lugar", r.place), ("grabado", r.recorded_at), ("fs_Hz", r.fs),
+                ("formato", r.subtype), ("canales", "mono" if r.mono else "estéreo"), ("duracion_archivo_s", r.duration_s), ("tramo_inicio_s", r.segment_s[0]),
+                ("tramo_fin_s", r.segment_s[1]), ("calibrada", "sí" if r.calibrated else "no"), ("unidad_nivel", r.level_unit)]
+        base += [(k, str(v)) if isinstance(v, (tuple, type(None))) else (k, v) for k, v in asdict(r.config).items()]
+        for weighting, wr in r.by_weighting.items():
+            base += [(f"{weighting}_Leq_{k}", v) for k, v in wr.leq_db.items()]
+            base += [(f"{weighting}_taue_min_{k}", v) for k, v in wr.taue_min.items()]
+            for ear in r.ears:
+                base += [(f"{weighting}_{ear}_cuadros_{k}", v) for k, v in wr.counts[ear].items()]
+        base += [("aviso", w) for w in r.warnings]
+        rows += [(r.name, k, v) for k, v in base]
+    return rows
+
+
+def _sheet_name(name, used):
+    """Nombre de hoja válido en Excel: sin caracteres prohibidos, hasta 31 caracteres y sin repetir."""
+    clean = "".join("_" if c in "[]:*?/\\" else c for c in name)[:31]
+    candidate, i = clean, 2
+    while candidate.lower() in used:
+        suffix = f" {i}"
+        candidate = clean[: 31 - len(suffix)] + suffix
+        i += 1
+    used.add(candidate.lower())
+    return candidate
+
+
+def _excel_value(v):
+    """Números como números de Python; NaN e infinitos quedan como celda vacía."""
+    if isinstance(v, (np.floating, float)):
+        return float(v) if np.isfinite(v) else None
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    if isinstance(v, np.bool_):
+        return bool(v)
+    return v
+
+
+def config_dict(cfg):
+    return asdict(cfg)
+
+
+def _pad(v, n):
+    return np.concatenate((v, np.full(n - v.size, np.nan))) if v.size < n else v
+
+
+def _fmt(v):
+    if isinstance(v, (float, np.floating)):
+        return "" if not np.isfinite(v) else f"{float(v):.6g}"
+    return v

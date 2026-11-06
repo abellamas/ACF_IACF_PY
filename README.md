@@ -5,6 +5,14 @@ Análisis de ACF / IACF corrido en Python, con tests y notebooks. Calcula Φ(0),
 ## Regla
 La carpeta con los materiales de Sato (`ACF_IACF`) es **solo lectura**: nada de este repo escribe ahí.
 
+## Aplicación de escritorio
+Calcula todos los factores de la ACF y la IACF de grabaciones binaurales, con su variabilidad (rango, P90 − P10, etc.), y exporta a Excel y CSV. También acepta grabaciones mono, en las que calcula sólo la ACF.
+```
+pip install -e ".[app]"
+python -m acfiacf.app
+```
+La lista de las grabaciones del 31/10 está en `data/mediciones_31_oct.csv`. Qué se validó y qué queda abierto está en `docs/validacion_MATLAB.md`.
+
 ---
 
 ## Instalación paso a paso (para Fausto)

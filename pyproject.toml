@@ -11,6 +11,10 @@ dependencies = ["numpy", "scipy", "matplotlib", "soundfile"]
 
 [project.optional-dependencies]
 dev = ["pytest", "jupyter", "pandas"]
+app = ["PyQt6", "pyqtgraph", "openpyxl"]
+
+[project.gui-scripts]
+acfiacf-app = "acfiacf.app.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

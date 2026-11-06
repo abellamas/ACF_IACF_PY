@@ -1,0 +1,345 @@
+% Documentación técnica del programa ACF / IACF. Compilar con lualatex dos veces.
+\documentclass[11pt,a4paper]{article}
+\usepackage{fontspec}
+\usepackage[spanish,es-tabla,es-nodecimaldot]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{booktabs,tabularx,array,longtable}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+\setmainfont{Latin Modern Roman}
+\setsansfont{Latin Modern Sans}
+\setmonofont{Latin Modern Mono}[Scale=0.95]
+\definecolor{tinta}{HTML}{2F5573}
+\titleformat{\section}{\sffamily\large\bfseries\color{tinta}}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\sffamily\normalsize\bfseries}{\thesubsection}{0.8em}{}
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+\renewcommand{\arraystretch}{1.15}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily Programa de análisis ACF / IACF}
+\fancyhead[R]{\small\sffamily\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\codigo}[1]{\texttt{#1}}
+
+\title{\sffamily\bfseries\color{tinta} Programa de análisis ACF / IACF\\[0.3em]
+\large\mdseries Documentación técnica y validación}
+\author{Téc. Abel M. Lamas\\ \small Ingeniería de Sonido, Universidad Nacional de Tres de Febrero}
+\date{Noviembre de 2026}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent Este documento describe un programa de escritorio que calcula los factores de la función de autocorrelación (ACF) y de la función de correlación cruzada interaural (IACF) del modelo de Ando a partir de grabaciones binaurales, junto con su variabilidad temporal. Define las magnitudes, la cadena de cálculo y las decisiones de implementación, e informa la validación contra el programa MATLAB de Sato con señales sintéticas y con grabaciones reales de Parque Los Andes. Los factores de la ACF y de la IACF coinciden con la referencia dentro de las tolerancias informadas. La duración efectiva $\tau_e$ queda señalada como el parámetro que requiere una decisión metodológica, porque su valor depende fuertemente del método de cálculo.
+\end{abstract}
+
+\tableofcontents
+
+\section{Propósito y alcance}
+El programa se desarrolló para una investigación sobre la variación temporal y espacial de las fuentes sonoras y la calidad percibida del paisaje sonoro en Parque Los Andes (Ciudad Autónoma de Buenos Aires). Cada grabación binaural produce series temporales de factores, que se resumen con descriptores de variabilidad para correlacionarlos con las respuestas de una encuesta, siguiendo el enfoque de Hermida Cadena \cite{hermida}.
+
+El cálculo es una adaptación en Python del programa de Sato, Bidondo y Soeta \cite{sato2014}. No reemplaza a ese programa como referencia, y se comparó con él en cada factor. Quedan fuera del alcance el filtro ELC del programa original y los indicadores psicoacústicos de la norma ISO/TS 12913-2.
+
+\section{Modelo y definiciones}
+\subsection{Notación}
+Se usa la notación de Soeta y Ando \cite[ec.~3.2, 3.3, 3.7 y 3.8]{soeta}. Ando \cite{ando1998} y Sato y Wu \cite{satowu} usan $t$ para la posición de la ventana y $s$ para la variable de integración, es decir, las mismas letras con los papeles invertidos.
+
+\begin{table}[H]
+\centering\small
+\caption{Variables del análisis.}
+\begin{tabularx}{\textwidth}{@{}lY@{}}
+\toprule
+Símbolo & Significado\\
+\midrule
+$p_{l,r}(t)$ & Señal en el oído izquierdo o derecho\\
+$p'_{l,r}(t)$ & Señal ponderada, $p'_{l,r}(t)=p_{l,r}(t)*s_e(t)$, donde $s_e(t)$ es la respuesta al impulso de la red de ponderación A\\
+$t$ & Variable de integración, el tiempo dentro de la ventana\\
+$\tau$ & Retardo de la copia desplazada\\
+$2T$ & Duración de la ventana rectangular (intervalo de integración)\\
+$s$ & Centro de la ventana (\emph{running step} en Soeta y Ando)\\
+$R_s$ & Separación entre dos valores consecutivos de $s$ (paso)\\
+$D$ & Duración del tramo analizado\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Función de autocorrelación}
+\begin{equation}
+\Phi_{ll}(\tau;s,T)=\frac{1}{2T}\int_{s-T}^{s+T}p'_l(t)\,p'_l(t+\tau)\,dt
+\end{equation}
+\begin{equation}
+\phi_{ll}(\tau;s,T)=\frac{\Phi_{ll}(\tau;s,T)}{\sqrt{\Phi_{ll}(0;s,T)\,\Phi_{ll}(0;s+\tau,T)}}
+\end{equation}
+El oído derecho se define igual con el subíndice $rr$. La copia $p'(t+\tau)$ es la señal real después de la ventana, de modo que cada cuadro necesita $2T+\tau_{\max}$ de señal y no hay desplazamiento circular.
+
+\subsection{Función de correlación cruzada interaural}
+\begin{equation}
+\Phi_{lr}(\tau;s,T)=\frac{1}{2T}\int_{s-T}^{s+T}p'_l(t)\,p'_r(t+\tau)\,dt
+\end{equation}
+\begin{equation}
+\phi_{lr}(\tau;s,T)=\frac{\Phi_{lr}(\tau;s,T)}{\sqrt{\Phi_{ll}(0;s,T)\,\Phi_{rr}(0;s,T)}},\qquad |\tau|\le 1\ \text{ms}
+\end{equation}
+Esta forma del denominador es la que usa el programa de Sato. La sección~\ref{sec:diferencias} informa cómo difiere de la ecuación~3.7 del libro.
+
+\subsection{Factores}
+\begin{table}[H]
+\centering\small
+\caption{Factores calculados en cada ventana.}
+\begin{tabularx}{\textwidth}{@{}lY@{}}
+\toprule
+Factor & Definición usada\\
+\midrule
+$L(s)$ & Nivel de la ventana, $10\log_{10}\bigl(\overline{p'^2}/p_0^2\bigr)$ con $p_0=20\ \mu$Pa si hay calibración, o en dBFS si no la hay\\
+$\Phi(0)$ & Valor del programa de Sato, $10\log_{10}\sum p'^2$ sobre la ventana. Se exporta para comparar con él\\
+$\tau_1$, $\phi_1$ & Retardo y amplitud del primer pico mayor. Máximo de $\phi(\tau)\,e^{-\tau/10\,\text{ms}}$ entre el primer cruce por cero y $\tau_{1,\max}$ (20~ms por defecto)\\
+$W_{\phi(0)}$ & Ancho del pico en el origen, $2\tau_{0{,}5}$, con interpolación lineal en el cruce de $\phi=0{,}5$\\
+$\tau_e$ & Duración efectiva, retardo en que la envolvente de $10\log_{10}|\phi|$ llega a $-10$~dB (sección~\ref{sec:taue})\\
+IACC & Máximo de $\phi_{lr}(\tau)$ dentro de $|\tau|\le 1$~ms\\
+$\tau_{\mathrm{IACC}}$ & Retardo de ese máximo. Es negativo si se retarda el oído derecho\\
+$W_{\mathrm{IACC}}$ & Ancho del pico a $0{,}9\cdot\mathrm{IACC}$. Por defecto sin interpolar, como \codigo{iacffactor.m}, con resolución de $1/f_s$\\
+$L_L(s)$ & Nivel binaural, media geométrica de las energías de los dos oídos \cite[ec.~3.4]{soeta}\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Cadena de cálculo}
+Cada grabación estéreo sigue estos pasos, con el canal 0 como oído izquierdo y el canal 1 como derecho. Una grabación mono sigue los mismos pasos, pero sólo se calcula la ACF, porque la IACF compara los dos oídos y con un canal no existe.
+\begin{enumerate}
+\setlength{\itemsep}{0.1em}
+\item Lectura del WAV en coma flotante, normalizada a $[-1,1)$ para cualquier profundidad de bits.
+\item Calibración opcional a pascales, por canal (sección~\ref{sec:calibracion}).
+\item Ecualización opcional de los micrófonos DPA 4060, con un solo filtro FIR para los dos canales.
+\item Ponderación A o Z. El filtro A se implementa en secciones de segundo orden con la misma definición analógica que \codigo{adsgn.m} y vale 0~dB en 1~kHz.
+\item Resta de la media una sola vez a toda la señal. Como opción se puede restar en cada cuadro, como el programa de Sato.
+\item Recorte del tramo a analizar (inicio y duración).
+\item Cuadros móviles de duración $2T+\tau_{\max}$ cada $R_s$. Sólo se usan cuadros completos. El correlograma se calcula por FFT (teorema de Wiener--Khinchin) con largo suficiente para evitar el solapamiento circular.
+\item Factores por cuadro, resumen de cada serie y exportación.
+\end{enumerate}
+La cantidad de cuadros de la ACF es $\lfloor (D-2T-\tau_{\max})/R_s\rfloor+1$. Con $D=60$~s, $2T=2$~s, $\tau_{\max}=0{,}2$~s y $R_s=0{,}1$~s resultan 579 cuadros. La figura~\ref{fig:ventana} muestra el desplazamiento de la ventana y la figura~\ref{fig:correlograma} cómo cada ventana produce una curva $\phi(\tau)$ que forma una columna del correlograma.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{figuras/ventana_deslizante.png}
+\caption{Ventana de duración $2T$ desplazada sobre una señal de ejemplo. En la figura, $\Delta$ es el paso $R_s$.}
+\label{fig:ventana}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{figuras/correlograma_armado.png}
+\caption{De la ventana a la curva $\phi(\tau)$ y de las curvas al correlograma, para un seno que pasa de 1~Hz a 2~Hz.}
+\label{fig:correlograma}
+\end{figure}
+
+\section{Duración efectiva}\label{sec:taue}
+Se implementa el método iterativo de Sato y Wu \cite{satowu}, igual que \codigo{calculatetaue.m}. Se toman los máximos de $10\log_{10}|\phi|$ en tramos de ancho $\Delta$ y se ajusta una recta, que se extrapola hasta $-10$~dB.
+\begin{enumerate}
+\setlength{\itemsep}{0.1em}
+\item Si el máximo de $\phi$ después del primer cruce por cero es $\le 0{,}1$, no hay regresión y $\tau_e$ es el primer retardo con $\phi<0{,}1$.
+\item Si no, se prueban $\Delta$ de 3 a 10~ms y se conserva el de mayor coeficiente de correlación $R$.
+\item Si $R<0{,}85$, se prueban $\Delta$ de 20, 30, 40 y 50~ms.
+\item Si el resultado es negativo, se vuelve a la definición del punto~1.
+\end{enumerate}
+Los cuadros del punto~1 no son errores. Corresponden a la definición directa de $\tau_e$, y en ponderación A resultaron entre el 45~\% y el 91~\% de los cuadros de las grabaciones del parque. El programa informa por oído cuántos cuadros salieron por regresión, cuántos con $R\ge R_{\min}$ y cuántos por la definición directa. El parámetro \codigo{Método de $\tau_e$} define cuál variante se usa en la fila $\tau_e$, en $(\tau_e)_{\min}$ y en $(2T)_r$. Las demás se calculan y se informan siempre.
+
+\begin{table}[H]
+\centering\small
+\caption{Variantes de $\tau_e$ en el resumen.}
+\begin{tabularx}{\textwidth}{@{}lY@{}}
+\toprule
+Variante & Contenido\\
+\midrule
+$\tau_e$ & La variante elegida, con todos los cuadros. Por defecto, Sato y Wu\\
+$\tau_e$ Sato & Método iterativo con todos los cuadros\\
+$\tau_e$ Sato ($R\ge R_{\min}$) & Sólo las regresiones con $R\ge R_{\min}$ (0,85 por defecto)\\
+$\tau_e$ directo & Primer retardo con $\phi<0{,}1$, en todos los cuadros\\
+$\tau_e$ Kato & Método de Kato et al.\ \cite{kato}, sólo en cuadros con picos sobre $-5$~dB. Es una implementación propia sin referencia de MATLAB\\
+$\tau_e$ Kato + directo & Kato en esos cuadros y la definición directa en los demás. Es la opción que se puede elegir como alternativa\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Variabilidad}
+Cada serie se resume con los descriptores de Hermida Cadena \cite{hermida} más el desvío estándar muestral.
+\begin{table}[H]
+\centering\small
+\caption{Descriptores de cada serie. Se ignoran los cuadros sin valor.}
+\begin{tabularx}{\textwidth}{@{}lY@{}}
+\toprule
+Descriptor & Definición\\
+\midrule
+$n$ & Cantidad de cuadros con valor\\
+Media, mediana & Tendencia central\\
+Desvío & Desvío estándar con $n-1$\\
+Mínimo, máximo & Extremos de la serie\\
+Rango & Máximo menos mínimo\\
+P10, P90 & Percentiles comunes con interpolación lineal, de modo que P90 $\ge$ P10. No son niveles excedidos como $L_{10}$\\
+P90 $-$ P10 & Diferencia de percentiles, menos sensible que el rango a un cuadro aislado\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Para la ACF, el resumen se entrega por oído y como promedio de ambos. La ventana recomendada de Soeta y Ando \cite[ec.~3.6]{soeta} es $(2T)_r\approx 30\,(\tau_e)_{\min}$, y el programa informa $(\tau_e)_{\min}$ y $(2T)_r$ con todos los cuadros y con $R\ge R_{\min}$. Ando \cite{ando1998} recomienda obtener $(\tau_e)_{\min}$ con $2T=2$~s y paso de 100~ms. Soeta y Ando indican para el paso $R_s=K_2(2T)_r$ con $K_2$ entre $1/4$ y $1/2$.
+
+\section{Calibración y ecualización}\label{sec:calibracion}
+La sensibilidad de cada canal se obtiene de la grabación del calibrador (94~dB, 1~kHz). El valor eficaz del tono se mide por detección sincrónica en su frecuencia exacta, buscada en un entorno de $\pm 3$~\% de 1~kHz. Con esto el ruido de fondo no cuenta y un calibrador o un reloj de grabación apenas corridos no hacen perder nivel. La detección en 1000~Hz exactos perdía 0,15~dB en la calibración de 53~s de la medición.
+
+El filtro de los DPA 4060 es de fase mínima, obtenido por el cepstrum real. Promedia en dB las dos curvas medidas, normaliza a 0~dB en 1~kHz, corrige desde 500~Hz sin cortar agudos y limita la corrección a 12~dB. Sigue la corrección a menos de 0,5~dB entre 500~Hz y 16~kHz. Es el mismo filtro para los dos oídos, así que no introduce diferencia interaural, y no modifica la calibración.
+
+\section{Validación}
+\subsection{Señales de resultado conocido}
+El paquete incluye una batería automática de pruebas de cálculo. Comprueba tonos ($\tau_1=1/f$), ruido blanco, misma señal en los dos oídos (IACC $=1$, $\tau_{\mathrm{IACC}}=0$), un oído retrasado 0,5~ms, ruido independiente, resonadores con $\tau_e$ teórico, la calibración a 94~dB, los estadísticos contra cuentas a mano y la exportación.
+
+\subsection{Comparación con MATLAB, señales sintéticas}
+Se ejecutaron las funciones originales del programa de Sato en MATLAB R2026b, sin su interfaz y sin modificarlas, sobre 20 estímulos sintéticos y un ruido iterado.
+
+\begin{table}[H]
+\centering\small
+\caption{Diferencias con MATLAB en señales sintéticas.}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Factor & Diferencia máxima\\
+\midrule
+$\Phi(0)$ & $<5\times10^{-8}$~dB\\
+$\tau_1$ & idéntico\\
+$\phi_1$ & $<3\times10^{-3}$\\
+$W_{\phi(0)}$ & $<10^{-3}$~ms\\
+IACC & $<1{,}4\times10^{-3}$\\
+$\tau_{\mathrm{IACC}}$, $W_{\mathrm{IACC}}$ & idénticos, salvo ruido independiente\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Comparación con MATLAB, grabaciones reales}
+Se analizaron 60~s de dos grabaciones del 31 de octubre de 2026 (\codigo{STE-001} y \codigo{STE-007}), con $2T=2$~s, $R_s=0{,}1$~s, $\tau_{\max}=0{,}2$~s, ponderaciones A y Z y los dos oídos. Son 4632 cuadros de ACF y 2320 de IACF. Para esta comparación la media se restó en cada cuadro, igual que el programa de referencia.
+
+\begin{table}[H]
+\centering\small
+\caption{Diferencias con MATLAB en grabaciones reales.}
+\begin{tabularx}{\textwidth}{@{}lY@{}}
+\toprule
+Factor & Resultado\\
+\midrule
+$\Phi(0)$ & $<6\times10^{-8}$~dB\\
+$\tau_1$ & hasta una muestra (0,023~ms), en pocos cuadros\\
+$\phi_1$ & $<9\times10^{-4}$\\
+$W_{\phi(0)}$ & $<1{,}4\times10^{-3}$~ms\\
+$\tau_e$, cuadros directos & los mismos cuadros en todos los casos, con valor idéntico\\
+$\tau_e$, $\Delta$ elegido & igual en 4631 de 4632 cuadros\\
+$\tau_e$, regresión con igual $\Delta$ & diferencia relativa mediana de $2\times10^{-5}$ a $2\times10^{-4}$, máximo 24~\%\\
+IACC & $<4{,}5\times10^{-3}$\\
+$\tau_{\mathrm{IACC}}$ & distinto en 3 a 34 de 580 cuadros, hasta 0,45~ms\\
+$W_{\mathrm{IACC}}$ & distinto en 7 a 103 de 580 cuadros, hasta 0,2~ms\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Las diferencias de $\tau_{\mathrm{IACC}}$ y $W_{\mathrm{IACC}}$ provienen de que la ventana de $\pm1$~ms de MATLAB está corrida una muestra y de que trunca la copia desplazada. Esta comparación encontró un error de la primera versión en Python, que decidía la regresión de $\tau_e$ con $\phi_1$ en lugar del máximo posterior al primer cruce. Se corrigió, y las cifras de la tabla son posteriores a esa corrección.
+
+\subsection{Comparación con valores publicados}
+Hermida Cadena \cite{hermida} usa ventana de 2~s y paso de 100~ms en otras ciudades, por lo que la comparación sólo sirve para el orden de magnitud. La columna derecha resume 60~s de cuatro grabaciones del parque.
+
+\begin{table}[H]
+\centering\small
+\caption{Orden de magnitud frente a Hermida Cadena (2019). En $\tau_e$ se usa el promedio de los dos oídos.}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Factor & Hermida Cadena & Este programa\\
+\midrule
+IACC mediana, A & 0,10 a 0,39 & 0,19 a 0,24\\
+$\tau_{\mathrm{IACC}}$ rango, A & 0,03 a 1,75~ms & 1,00 a 1,72~ms\\
+$\tau_e$ mediana, A & 1,0 a 2,1~ms & Sato 0,15 a 1,71~ms; Kato 0,68 a 2,75~ms\\
+$\tau_e$ máximo, A & 1,2 a 42~ms & Sato 28 a 323~ms; Kato 0,69 a 77~ms\\
+$\tau_e$ mediana, Z & 2,2 a 11~ms & Sato 39 a 152~ms; Kato 6,4 a 9,8~ms\\
+$\tau_e$ máximo, Z & 8 a 46~ms & Sato 1224 a 12184~ms; Kato 38 a 88~ms\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Los factores de la IACF caen dentro de lo publicado. $\tau_e$ no, ya que con el método iterativo en ponderación Z resulta de 10 a 100 veces mayor. En esos cuadros la regresión ajusta el piso de la ACF, casi plano, y extrapola muy lejos. El método de Kato se acerca a los valores publicados, aunque da resultado sólo en una parte de los cuadros. Hermida Cadena cita a Sato y Wu \cite{satowu} sin indicar cuál de sus tres métodos empleó.
+
+\section{Diferencias con el programa de Sato y con el libro}\label{sec:diferencias}
+\begin{table}[H]
+\centering\small
+\caption{Diferencias conocidas y su efecto medido.}
+\begin{tabularx}{\textwidth}{@{}lY@{}}
+\toprule
+Tema & Detalle\\
+\midrule
+Unidad de $\tau_e$ & En MATLAB los cuadros directos salen en segundos y el resto en ms. Aquí siempre en ms\\
+Primer cuadro sin regresión & \codigo{acftaue\_GUI.m} se detiene con \codigo{taumax} sin definir. Aquí no ocurre\\
+$\tau_{\max}<0{,}2$~s & \codigo{regpoints.m} falla por índice fuera de rango. Aquí se usan las ventanas que entran\\
+Resta de la media & Sato la resta por cuadro y aquí se resta una vez a toda la señal. Efecto en $\phi_1$ menor a $1{,}1\times10^{-4}$\\
+Copia en la IACF & MATLAB trunca la copia desplazada. Aquí se suman los $N$ productos de la definición\\
+Normalización de la IACF & La ec.~3.7 de Soeta usa $\Phi_{rr}(0;s+\tau,T)$ y Sato la ventana sin correr. Se sigue a Sato. Con $2T=2$~s, IACC cambia hasta $1{,}3\times10^{-3}$. Con $2T=30$~ms, hasta 0,08\\
+IACC con módulo & La ec.~3.9 de Soeta pide $|\phi_{lr}|_{\max}$ y Sato el máximo con signo. Se sigue a Sato. El módulo cambiaría 7 de 580 cuadros en \codigo{STE-007} con A\\
+Signo de $\tau_{\mathrm{IACC}}$ & Soeta (Fig.~3.12) y Sato usan signos opuestos. Se sigue a Sato. No afecta al rango ni a P90 $-$ P10\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Limitaciones y decisiones abiertas}
+\begin{itemize}
+\setlength{\itemsep}{0.1em}
+\item \textbf{Método de $\tau_e$.} Es la decisión principal. El valor y su variabilidad cambian mucho según el método y los cuadros incluidos, y debe fijarse y justificarse antes de correlacionar. Kato + directo evita extrapolar el piso de la ACF, con medianas en Z de 3,8 a 4,0~ms y máximos de 31 a 86~ms en \codigo{STE-001} y \codigo{STE-007}. No debe elegirse sólo porque se acerque a Hermida Cadena, cuyo método se desconoce.
+\item \textbf{$(\tau_e)_{\min}$.} En ponderación A resultó de 0,04 a 0,1~ms, lo que daría ventanas sin sentido físico. En ponderación Z, con $R\ge R_{\min}$, resultó de 13 a 16~ms, es decir $(2T)_r\approx 0{,}4$ a $0{,}5$~s.
+\item \textbf{Ponderación y ventana de la IACF.} Falta definir A o Z, y una ventana de 2~s o de unos 30~ms para fuentes en movimiento.
+\item \textbf{Minuto de escucha.} En las grabaciones de más de un minuto hay que indicar el tramo correcto.
+\item \textbf{Calibración.} El tono \codigo{STE-000} está en 48~kHz y 24~bits y las grabaciones en 44,1~kHz y 16~bits. El nivel en dBFS no depende de eso, pero debe confirmarse que la ganancia fue la misma.
+\item \textbf{Niveles.} Los niveles calibrados todavía no se compararon con el sonómetro.
+\item \textbf{Ecualización.} El filtro es una reimplementación y no se comparó con el script original.
+\item \textbf{Sin referencia de MATLAB.} El método de Kato no existe en ese programa.
+\end{itemize}
+
+\section{Atribución}
+\begin{table}[H]
+\centering\small
+\caption{Origen de cada método y de cada implementación.}
+\begin{tabularx}{\textwidth}{@{}lY@{}}
+\toprule
+Elemento & Origen\\
+\midrule
+Modelo y factores de la ACF y la IACF & Ando \cite{ando1998}; notación de Soeta y Ando \cite{soeta}\\
+Método iterativo de $\tau_e$ & Sato y Wu \cite{satowu}\\
+Programa de referencia en MATLAB & Sato, Bidondo y Soeta \cite{sato2014}. No se modificó ni se incluye en este programa\\
+Método de $\tau_e$ con $\Delta\tau=\tau_1$ & Kato et al.\ \cite{kato}. La implementación y sus detalles son de este programa: el primer pico es el de $\tau=0$, el piso de ajuste es de $-5$~dB y el pico de cada período es el máximo en $k\tau_1\pm\tau_1/2$\\
+Descriptores de variabilidad & Hermida Cadena \cite{hermida}\\
+Ventana recomendada $(2T)_r$ y paso & Soeta y Ando \cite{soeta}\\
+Código de este programa & Adaptación en Python escrita para esta investigación, comparada con el programa de referencia\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Uso del programa}
+Se instala con \codigo{pip install -e ".[app]"} y se abre con \codigo{python -m acfiacf.app}. En el panel izquierdo se agregan las grabaciones mono o estéreo, con su lugar, inicio y duración, se elige la calibración y se definen los parámetros. Los valores por defecto son $2T=2$~s, $R_s=0{,}1$~s, $\tau_{\max}=0{,}2$~s y ponderación A. El panel derecho presenta el resumen con la variabilidad de cada factor, la señal, los correlogramas con el detalle de cada cuadro y la comparación entre mediciones. Con una medición mono, la pestaña IACF queda deshabilitada, el resumen muestra un solo canal y en la comparación los valores de la IACF quedan vacíos.
+
+\IfFileExists{figuras/captura_resumen.png}{%
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{figuras/captura_resumen.png}
+\caption{Pestaña de resumen con una grabación de Parque Los Andes.}
+\end{figure}}{}
+
+Los resultados se exportan en un libro de Excel (\codigo{.xlsx}), con los números guardados como números, y en tres formatos CSV. El libro tiene las hojas \codigo{Resumen}, \codigo{Por medición}, \codigo{Datos} y una hoja de series por medición y ponderación. El resumen largo tiene una fila por medición, ponderación, canal y parámetro. El resumen ancho tiene una fila por medición, pensado para JASP, con columnas como \codigo{A\_IACF\_tau\_iacc\_ms\_p90\_p10}. Las series tienen un archivo por ponderación, con los valores cuadro por cuadro.
+
+\begin{thebibliography}{9}
+\bibitem{ando1998} Ando, Y. (1998). \emph{Architectural Acoustics: Blending Sound Sources, Sound Fields, and Listeners}. Springer.
+\bibitem{hermida} Hermida Cadena, L.~F. (2019). \emph{Desarrollo de un modelo de evaluación de paisajes sonoros según aspectos espaciales, temporales, subjetivos y de contexto}. Tesis doctoral, Universidad Politécnica de Madrid.
+\bibitem{kato} Kato, K., Hirawa, T., Kawai, K., Yano, T. y Ando, Y. (2006). \emph{Journal of Temporal Design in Architecture and the Environment}, 6(1).
+\bibitem{satowu} Sato, S. y Wu, S. (2011). Comparison of different calculation methods of effective duration ($\tau_e$) of the running autocorrelation function of music signals. \emph{Acta Acustica united with Acustica}.
+\bibitem{sato2014} Sato, S., Bidondo, A. y Soeta, Y. (2014). MATLAB program for calculating the parameters of the autocorrelation and interaural cross-correlation functions based on Ando's auditory-brain model. \emph{137th Audio Engineering Society Convention}, Los Ángeles.
+\bibitem{soeta} Soeta, Y. y Ando, Y. (2015). \emph{Neurally Based Measurement and Evaluation of Environmental Noise}. Springer.
+\end{thebibliography}
+\end{document}
