@@ -1,0 +1,12 @@
+- [Estado de ACF_IACF_PY](project-acf-iacf-py-estado.md) — repo nuevo: paquete, tests, notebooks 01–04, estímulos, docs
+- [Código de Sato y bugs verificados](project-codigo-acf-iacf.md) — mapa de archivos y comportamientos comprobados ejecutándolo
+- [Sato = solo lectura](feedback-sato-solo-lectura.md) — nunca modificar la carpeta de Sato; trabajo nuevo en ACF_IACF_PY
+- [Usuario nuevo en MATLAB](user-matlab-novato.md) — tiene R2026b desde 2026-10-16, nunca lo usó: explicar paso a paso
+- [GUIs de Sato en MATLAB](project-sato-gui-matlab.md) — receta, parámetros del IRN, bugs, copia corregida de acftaue_GUI
+- [Estilo de explicación y trabajo](feedback-estilo-explicaciones.md) — solo lo pedido, definir variables, notación de su libro, gráficos
+- [Concepto ACF/NACF y libros](project-acf-concepto-notacion.md) — fórmulas Soeta/Ando, 2T, paso, solapamiento, referencias de página
+- [Ubicación de memorias](memory-location.md) — las memorias del proyecto van en esta carpeta de Drive
+- [Notebook 00_Teoria](project-notebook-00-teoria.md) — secciones 1 a 10, convenciones n/m/s, ACF largo plazo y primera ventana móvil, pendiente
+- [Sato, resta de media y τmax](project-sato-acf-resta-media-y-taumax.md) — qué hace ACF.py, criterio de Abel, comparación pendiente
+- [Guardar y commitear](feedback-guardar-y-commitear.md) — pérdida del 24/10, guardar seguido, commits y push los decide Abel
+- [Aplicación ACF/IACF](project-app-acf-iacf.md) — PyQt y analysis.py del 6/11, validación real contra MATLAB, decisión abierta sobre τe
