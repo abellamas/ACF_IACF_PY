@@ -10,3 +10,4 @@
 - [Sato, resta de media y τmax](project-sato-acf-resta-media-y-taumax.md) — qué hace ACF.py, criterio de Abel, comparación pendiente
 - [Guardar y commitear](feedback-guardar-y-commitear.md) — pérdida del 24/10, guardar seguido, commits y push los decide Abel
 - [Aplicación ACF/IACF](project-app-acf-iacf.md) — PyQt y analysis.py del 6/11, validación real contra MATLAB, decisión abierta sobre τe
+- [τe, métodos y cambios en la app](project-taue-metodos-y-app.md) — citas de Ando, Soeta y Sato, números en A y Z, postura de Abel y cambios sin commit (11/11/2026)

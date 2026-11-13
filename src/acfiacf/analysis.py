@@ -10,13 +10,14 @@ Notación de Soeta (2015, ec. 3.2 y 3.3): `s` es el centro de la ventana y 2T su
 comienzo de la ventana, que es lo que muestra el software de Sato, y `s_s`, el centro.
 """
 import csv
-from dataclasses import asdict, dataclass, field
+from dataclasses import replace, asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
+from scipy.signal import butter, hilbert, sosfiltfilt
 import soundfile as sf
 
-from .acf_factors import first_below, tau1_phi1, tau_e, tau_e_kato, wphi0
+from .acf_factors import FINE_DELTAS, SATO_DELTAS, first_below, tau1_phi1, tau_e, tau_e_kato, wphi0
 from .correlogram import frame_nacf
 from .eq import apply_eq
 from .filters import a_weighting
@@ -33,12 +34,17 @@ ACF_PARAMS = (
     ("tau1_ms", "τ1", "ms", "Retardo del primer pico mayor"),
     ("phi1", "φ1", "", "Amplitud del primer pico mayor"),
     ("wphi0_ms", "Wφ(0)", "ms", "Ancho del pico en el origen"),
-    ("taue_ms", "τe", "ms", "Duración efectiva con el método elegido, todos los cuadros"),
-    ("taue_sato_ms", "τe Sato", "ms", "Método iterativo de Sato y Wu (2011), todos los cuadros"),
+    ("taue_ms", "τe", "ms", "Duración efectiva con el método elegido, todas las ventanas"),
+    ("taue_sato_ms", "τe Sato", "ms", "Método iterativo de Sato y Wu (2011), todas las ventanas"),
     ("taue_reg_ms", "τe Sato (R ≥ Rmín)", "ms", "Método de Sato y Wu, sólo regresiones con R ≥ Rmín"),
     ("taue_cross_ms", "τe directo", "ms", "Primer retardo con φ < 0,1 (definición directa)"),
-    ("taue_kato_ms", "τe Kato", "ms", "Método de Kato et al. (2006), sólo cuadros con picos sobre −5 dB; implementación propia, sin referencia de MATLAB"),
-    ("taue_kato_full_ms", "τe Kato + directo", "ms", "Kato et al. (2006) y, en los cuadros sin picos sobre −5 dB, la definición directa"),
+    ("taue_kato_ms", "τe Kato", "ms", "Método de Kato (Kato et al. 2006; Sato y Wu 2011), picos entre φ1 y φ1 − 5 dB hasta 100 ms; sin referencia de MATLAB"),
+    ("taue_kato_full_ms", "τe Kato + directo", "ms", "Kato y, en las ventanas sin recta de Kato, la definición directa (combinación propia, sin fuente)"),
+    ("taue_sato_R", "R de Sato", "", "Alineación de los picos en la recta de Sato y Wu (2011), sólo ventanas con regresión; R ≥ 0,85 es una recta buena"),
+    ("taue_kato_R", "R de Kato", "", "Alineación de los picos en la recta de Kato, sólo ventanas con valor; con dos puntos vale 1 siempre"),
+    ("taue_reg_R", "R de Sato (R ≥ Rmín)", "", "R de Sato y Wu, sólo regresiones con R ≥ Rmín"),
+    ("taue_delta_ms", "Δτ de Sato", "ms", "Ancho del intervalo Δτ de la recta elegida por Sato y Wu, sólo ventanas con regresión"),
+    ("taue_reg_delta_ms", "Δτ de Sato (R ≥ Rmín)", "ms", "Δτ de Sato y Wu, sólo regresiones con R ≥ Rmín"),
 )
 IACF_PARAMS = (
     ("ll_db", "LL", "dB", "Nivel binaural de la ventana"),
@@ -68,12 +74,15 @@ class AnalysisConfig:
     maxtau1_s: float = 0.02
     wphi_level: float = 0.5
     max_iad_s: float = 1e-3  # retardo interaural máximo
-    width_method: str = "matlab"  # "matlab" (iacffactor.m, sin interpolar) o "interp"
-    demean: str = "global"  # "global": una vez a toda la señal; "frame": en cada cuadro, como Sato
+    width_method: str = "interp"  # "matlab" (iacffactor.m, sin interpolar) o "interp"
+    demean: str = "frame"  # "global": una vez a toda la señal; "frame": en cada cuadro, como Sato
     eq_dpa: bool = False  # aplicar el FIR de los DPA 4060
     r_min: float = 0.85  # R mínimo para contar una regresión de tau_e como buena (Sato y Wu 2011)
     taue_method: str = "sato"  # "sato": iterativo de Sato y Wu (2011); "kato": Kato et al. (2006) con respaldo directo
-    store_tau_ms: float = 100.0  # retardos que se guardan de cada NACF para los gráficos
+    taue_paper_filter: bool = True  # Delta >= 20 ms: tras los tres primeros picos, sólo los que superan phi(tau1) - 5 dB (Sato y Wu 2011, p. 435); calculatetaue.m no lo hace
+    taue_fine_deltas: bool = True  # siempre True en la app: Delta del paso 1 = 0,5; 1; 2 … 10 ms (variante propia, no está en Sato); False sólo para comparar con calculatetaue.m
+    taue_first_window: bool = False  # True: la regresión de Sato incluye la primera ventana Delta (el origen); False: la omite, como Sato
+    store_tau_ms: float = 200.0  # retardos que se guardan de cada NACF para los gráficos; 200 ms para ver todos los puntos de la regresión de tau_e
     store_frames: int = 600  # cuadros que se guardan como máximo para los gráficos
 
 
@@ -140,7 +149,7 @@ class Result:
     calibrated: bool
     level_unit: str  # "dB" o "dBFS"
     envelope_t: np.ndarray  # eje de tiempo de la envolvente [s]
-    envelope: dict  # {"L": (mínimos, máximos), "R": (...)} en Pa o en unidades del WAV; en mono, {"M": (...)}
+    envelope: dict  # {"L": (−envolvente, envolvente) de Hilbert suavizada a 20 Hz, "R": (...)} en Pa o en unidades del WAV; en mono, {"M": (...)}
     by_weighting: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
     ears: tuple = EARS  # canales analizados: ("L", "R") o, en mono, ("M",)
@@ -189,7 +198,7 @@ def _acf_series(y, fs, cfg, ref, progress, cancel):
     if starts.size == 0:
         raise ValueError(f"el tramo dura {y.size / fs:.2f} s y hace falta al menos {cfg.int_s + cfg.tmax_s:.2f} s (2T + τmax)")
     keys = ("level_db", "phi0_db", "tau1_ms", "phi1", "wphi0_ms", "taue_ms", "taue_R", "delta_ms", "taue_slope", "taue_intercept",
-            "taue_cross_ms", "taue_kato_ms")
+            "taue_cross_ms", "taue_kato_ms", "taue_kato_R")
     out = {key: np.full(starts.size, np.nan) for key in keys}
     keep = _stored(starts.size, cfg.store_frames)
     keep_set = {int(v): i for i, v in enumerate(keep)}
@@ -205,17 +214,24 @@ def _acf_series(y, fs, cfg, ref, progress, cancel):
         t1, p1 = tau1_phi1(phi, fs, cfg.mintau1_s, cfg.maxtau1_s)
         out["tau1_ms"][i], out["phi1"][i] = t1 * 1000, p1
         out["wphi0_ms"][i] = wphi0(phi, fs, cfg.wphi_level) * 1000
-        te = tau_e(phi, fs)
+        te = tau_e(phi, fs, skip_first=not cfg.taue_first_window, paper_filter=cfg.taue_paper_filter,
+                   deltas_ms=FINE_DELTAS if cfg.taue_fine_deltas else SATO_DELTAS,
+                   reach_db=-5.0 if cfg.taue_fine_deltas else None)
         out["taue_ms"][i], out["taue_R"][i], out["delta_ms"][i] = te.taue * 1000, te.r, te.delta * 1000
         out["taue_slope"][i], out["taue_intercept"][i] = te.slope, te.intercept
         out["taue_cross_ms"][i] = first_below(phi, fs) * 1000
-        out["taue_kato_ms"][i] = tau_e_kato(phi, fs, t1)[0] * 1000
+        tk, _, rk = tau_e_kato(phi, fs, return_r=True)
+        out["taue_kato_ms"][i], out["taue_kato_R"][i] = tk * 1000, rk if np.isfinite(tk) else np.nan
         if i in keep_set:
             stored[keep_set[i]] = phi[:n_tau]
         if progress and (i % 16 == 0 or i == starts.size - 1):
             progress((i + 1) / starts.size)
     out["taue_sato_ms"] = out["taue_ms"].copy()
+    out["taue_sato_R"] = np.where(out["taue_R"] > 0, out["taue_R"], np.nan)  # R = 0 marca los cuadros sin regresión
     out["taue_reg_ms"] = np.where(out["taue_R"] >= cfg.r_min, out["taue_sato_ms"], np.nan)
+    out["taue_reg_R"] = np.where(out["taue_R"] >= cfg.r_min, out["taue_R"], np.nan)
+    out["taue_delta_ms"] = np.where(out["taue_R"] > 0, out["delta_ms"], np.nan)  # Δτ de la recta de Sato; sin valor en los directos
+    out["taue_reg_delta_ms"] = np.where(out["taue_R"] >= cfg.r_min, out["delta_ms"], np.nan)
     out["taue_kato_full_ms"] = np.where(np.isfinite(out["taue_kato_ms"]), out["taue_kato_ms"], out["taue_cross_ms"])
     if cfg.taue_method == "kato":
         out["taue_ms"] = out["taue_kato_full_ms"].copy()
@@ -276,7 +292,9 @@ def _long_term(y, fs, cfg, remove):
         return dict(tau1_ms=np.nan, phi1=np.nan, wphi0_ms=np.nan, taue_ms=np.nan, taue_R=np.nan)
     phi, _ = frame_nacf(y, fs, int_s, cfg.tmax_s, remove_mean=remove)
     t1, p1 = tau1_phi1(phi, fs, cfg.mintau1_s, cfg.maxtau1_s)
-    te = tau_e(phi, fs)
+    te = tau_e(phi, fs, skip_first=not cfg.taue_first_window, paper_filter=cfg.taue_paper_filter,
+                   deltas_ms=FINE_DELTAS if cfg.taue_fine_deltas else SATO_DELTAS,
+                   reach_db=-5.0 if cfg.taue_fine_deltas else None)
     return dict(tau1_ms=t1 * 1000, phi1=p1, wphi0_ms=wphi0(phi, fs, cfg.wphi_level) * 1000, taue_ms=te.taue * 1000, taue_R=te.r)
 
 
@@ -311,13 +329,15 @@ def analyze_recording(path, cfg=None, calibration=None, place="", progress=None,
     if cfg.duration_s is not None and (i1 - i0) < int(round(cfg.duration_s * fs)):
         warnings.append(f"El archivo termina antes: se analizan {(i1 - i0) / fs:.1f} s en lugar de {cfg.duration_s:g} s.")
 
-    bins = min(4000, i1 - i0)
+    bins = min(1500, i1 - i0)  # ponytail: 1500 intervalos alcanzan para ver la envolvente; más resolución no aporta
     edges = np.linspace(i0, i1, bins + 1).astype(int)
+    counts = np.diff(edges)
     env = {}
     for j, ear in enumerate(ears):
-        lo = np.minimum.reduceat(data[:, j], edges[:-1])
-        hi = np.maximum.reduceat(data[:, j], edges[:-1])
-        env[ear] = (lo.astype(np.float32), hi.astype(np.float32))
+        mag = np.abs(hilbert(data[i0:i1, j]))  # envolvente de Hilbert: módulo de la señal analítica
+        mag = sosfiltfilt(butter(2, 20, fs=fs, output="sos"), mag)  # suavizada a 20 Hz: línea continua, como en un editor de audio
+        hi = np.maximum(np.add.reduceat(mag, edges[:-1] - i0) / counts, 0)
+        env[ear] = ((-hi).astype(np.float32), hi.astype(np.float32))  # espejada arriba y abajo
 
     result = Result(path=path, name=Path(path).stem, place=place, fs=int(fs), duration_s=data.shape[0] / fs,
                     segment_s=(i0 / fs, i1 / fs), subtype=info.subtype, recorded_at=recording_time(path), config=cfg,
@@ -396,6 +416,110 @@ def analyze_recording(path, cfg=None, calibration=None, place="", progress=None,
     return result
 
 
+def block_bootstrap_ci(values, block, n_boot=1000, level=0.95, seed=0):
+    """Intervalo de confianza de la mediana por bootstrap de bloques móviles (Künsch 1989).
+
+    Las ventanas vecinas comparten audio y no son independientes: se remuestrean tramos de `block` valores seguidos.
+    Devuelve (inferior, superior); nan si hay menos de tres bloques (tramos de 2T sin solapar) de datos.
+    """
+    v = np.asarray(values, float)
+    v = v[np.isfinite(v)]
+    n = v.size
+    block = int(max(1, block))
+    if n < 2 or n < 3 * block:  # menos de tres tramos independientes: no hay con qué estimar la variación
+        return np.nan, np.nan
+    rng = np.random.default_rng(seed)
+    starts = np.arange(n - block + 1)
+    k = int(np.ceil(n / block))
+    meds = np.empty(n_boot)
+    for b in range(n_boot):
+        idx = (rng.choice(starts, k)[:, None] + np.arange(block)).ravel()[:n]
+        meds[b] = np.median(v[idx])
+    a = (1 - level) / 2
+    return float(np.quantile(meds, a)), float(np.quantile(meds, 1 - a))
+
+
+SEARCH_TMAX_S = 0.2  # tope de τmax en Buscar 2T: los 200 ms que necesita la regresión de τe
+WINDOW_GRID = tuple(round(0.1 * i, 1) for i in range(1, 11)) + tuple(1.0 + 0.5 * i for i in range(1, 9))  # 0,1 a 1 s de a 0,1; 1,5 a 5 s de a 0,5
+
+
+MAX_HALF_CI = 0.10  # precisión: la mitad del IC 95 % no pasa el 10 % de la mediana
+MAX_BIAS = 0.10  # sesgo: la mediana con R >= Rmín no se aleja más del 10 % de la mediana con todas las ventanas
+
+
+def search_window(path, cfg, grid=WINDOW_GRID, progress=None, cancel=None, ahead=2):
+    """Prueba cada 2T de grid y devuelve (filas, recomendada). Criterio propio, no está en la bibliografía.
+
+    Un 2T "cumple" si (1) la mitad de su IC 95 % de la mediana de τe (bootstrap de bloques) no pasa MAX_HALF_CI de la
+    mediana (precisión), (2) la mediana con R >= Rmín no se aleja más de MAX_BIAS de la mediana con todas las ventanas
+    (sin sesgo) y (3) es estable: su IC se solapa con los de los `ahead` 2T siguientes. El porcentaje de ventanas con
+    R >= Rmín se informa pero no es condición. Recomendada: el primer 2T que cumple y cuyo 2T siguiente también cumple, para no
+    quedar justo en el borde de la zona estable. None si ninguno.
+
+    En estéreo analiza los dos oídos y el 2T cumple si alguno llega; en mono, el único canal. Usa la primera ponderación
+    de cfg. τmax se adapta a 2T/5, con tope fijo de 200 ms (no depende del τmax de la cinta).
+    """
+    data, fs = sf.read(str(path), always_2d=True, dtype="float64")
+    i0 = int(round(cfg.start_s * fs))
+    i1 = data.shape[0] if cfg.duration_s is None else min(data.shape[0], i0 + int(round(cfg.duration_s * fs)))
+    names = ("L", "R") if data.shape[1] == 2 else ("M",)
+    segs = []
+    for j in range(len(names)):
+        y = a_weighting(data[:, j], fs) if cfg.weightings[0] == "A" else data[:, j].copy()
+        if cfg.demean == "global":
+            y = y - y.mean()
+        segs.append(y[i0:i1])
+    rows = []
+    total = len(grid) * len(names)
+    for i, w in enumerate(grid):
+        c = replace(cfg, int_s=w, tmax_s=min(SEARCH_TMAX_S, w / 5))  # τmax = 2T/5, con tope fijo de 200 ms
+        row = dict(int_s=w, tmax_ms=c.tmax_s * 1000)
+        try:
+            for j, (name, seg) in enumerate(zip(names, segs)):
+                k = i * len(names) + j
+                step = (lambda f, k=k, w=w, name=name: progress((k + f) / total, f"2T = {w:g} s · {name}")) if progress else (lambda f: None)
+                series = _acf_series(seg, fs, c, 1.0, step, cancel)[0]
+                R = np.asarray(series["taue_R"], float)
+                good = R >= cfg.r_min
+                te_all = np.asarray(series["taue_ms"], float)
+                te = te_all[good]
+                row[f"good_{name}"] = 100.0 * good.mean() if R.size else np.nan
+                row[f"n_{name}"], row[f"ngood_{name}"] = int(R.size), int(good.sum())
+                row[f"taue_{name}"] = float(np.median(te)) if te.size else np.nan
+                row[f"values_{name}"] = te  # τe de las ventanas buenas, en orden temporal, para el bootstrap
+                row[f"stats_{name}"] = dict(  # τe de las ventanas buenas y de todas, para ver estabilidad
+                    med_good=float(np.median(te)) if te.size else np.nan, mean_good=float(np.mean(te)) if te.size else np.nan,
+                    med_all=float(np.nanmedian(te_all)) if te_all.size else np.nan, mean_all=float(np.nanmean(te_all)) if te_all.size else np.nan)
+        except ValueError:  # el tramo es más corto que 2T + τmax
+            break
+        best = max(names, key=lambda n: row[f"good_{n}"])
+        row.update(good_pct=row[f"good_{best}"], best=best, taue_median_ms=row[f"taue_{best}"], **row[f"stats_{best}"])
+        block = int(round(w / cfg.step_s))  # ventanas que caben en un 2T: las que comparten audio
+        row["n"], row["n_good"] = row[f"n_{best}"], row[f"ngood_{best}"]
+        row["n_blocks"] = row["n_good"] / max(block, 1)  # tramos de 2T sin solapamiento: la información independiente
+        row["ci_low"], row["ci_high"] = block_bootstrap_ci(row[f"values_{best}"], block)
+        v = np.asarray(row[f"values_{best}"], float)
+        if v.size:  # caja: P25, P75 y bigotes hasta el último valor dentro de 1,5 rangos intercuartiles
+            q1, q3 = np.percentile(v, [25, 75])
+            inside = v[(v >= q1 - 1.5 * (q3 - q1)) & (v <= q3 + 1.5 * (q3 - q1))]
+            row.update(p25=float(q1), p75=float(q3), whisk_low=float(inside.min()), whisk_high=float(inside.max()))
+        else:
+            row.update(p25=np.nan, p75=np.nan, whisk_low=np.nan, whisk_high=np.nan)
+        prev = rows[-1]["med_good"] if rows else np.nan  # cambio de la mediana respecto del 2T anterior
+        row["change_pct"] = 100.0 * (row["med_good"] - prev) / prev if np.isfinite(prev) and prev else np.nan
+        rows.append(row)
+    for i, r in enumerate(rows):  # estable: su intervalo se solapa con los de los 2T siguientes
+        nxt = rows[i + 1:i + 1 + ahead]
+        r["stable"] = bool(nxt) and np.isfinite(r["ci_low"]) and all(
+            np.isfinite(o["ci_low"]) and o["ci_low"] <= r["ci_high"] and r["ci_low"] <= o["ci_high"] for o in nxt)
+        med = r["med_good"]
+        r["half_ci_pct"] = 100 * (r["ci_high"] - r["ci_low"]) / 2 / med if np.isfinite(med) and med else np.nan
+        r["bias_pct"] = 100 * (med - r["med_all"]) / r["med_all"] if np.isfinite(med) and r["med_all"] else np.nan
+        r["meets"] = bool(r["half_ci_pct"] <= 100 * MAX_HALF_CI and abs(r["bias_pct"]) <= 100 * MAX_BIAS and r["stable"])
+    chosen = next((r for i, r in enumerate(rows) if r["meets"] and i + 1 < len(rows) and rows[i + 1]["meets"]), None)
+    return rows, chosen
+
+
 def recommended_window(taue_min_ms, k=30.0):
     """(2T)r de Soeta (2015, ec. 3.6), acotada como en point.adaptive_window."""
     return adaptive_window(taue_min_ms, k)
@@ -470,12 +594,12 @@ def write_wide_csv(results, path):
 
 
 def _series_table(wr):
-    """Series cuadro por cuadro de una ponderación: (columnas, arrays por columna)."""
+    """Series ventana por ventana de una ponderación: (columnas, arrays por columna)."""
     n = max(*(s["s_s"].size for s in wr.acf.values()), wr.iacf["s_s"].size if wr.iacf else 0)
-    columns, data = ["cuadro"], [np.arange(n)]
+    columns, data = ["ventana"], [np.arange(n)]
     for ear in wr.acf:
         for key in ("start_s", "s_s", "level_db", "phi0_db", "tau1_ms", "phi1", "wphi0_ms", "taue_ms", "taue_sato_ms", "taue_R",
-                    "delta_ms", "taue_cross_ms", "taue_kato_ms", "taue_kato_full_ms"):
+                    "delta_ms", "taue_cross_ms", "taue_kato_ms", "taue_kato_R", "taue_kato_full_ms"):
             columns.append(f"{ear}_{key}")
             data.append(_pad(wr.acf[ear][key], n))
     if wr.iacf:
@@ -486,7 +610,7 @@ def _series_table(wr):
 
 
 def write_series_csv(result, folder):
-    """Series cuadro por cuadro de una grabación: un CSV por ponderación. Devuelve las rutas."""
+    """Series ventana por ventana de una grabación: un CSV por ponderación. Devuelve las rutas."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     paths = []
@@ -507,7 +631,7 @@ def write_excel(results, path, include_series=True):
 
     Hojas: "Resumen" (una fila por medición, ponderación, canal y parámetro), "Por medición" (una fila por medición,
     para JASP), "Datos" (archivo, tramo, parámetros de cálculo, niveles y conteos de tau_e) y, con include_series, una hoja de
-    series cuadro por cuadro por medición y ponderación.
+    series ventana por ventana por medición y ponderación.
     """
     from openpyxl import Workbook
     from openpyxl.cell import WriteOnlyCell
@@ -575,7 +699,7 @@ def _data_rows(results):
             base += [(f"{weighting}_Leq_{k}", v) for k, v in wr.leq_db.items()]
             base += [(f"{weighting}_taue_min_{k}", v) for k, v in wr.taue_min.items()]
             for ear in r.ears:
-                base += [(f"{weighting}_{ear}_cuadros_{k}", v) for k, v in wr.counts[ear].items()]
+                base += [(f"{weighting}_{ear}_ventanas_{k}", v) for k, v in wr.counts[ear].items()]
         base += [("aviso", w) for w in r.warnings]
         rows += [(r.name, k, v) for k, v in base]
     return rows

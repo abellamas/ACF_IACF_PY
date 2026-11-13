@@ -6,11 +6,15 @@ originales, así las líneas, el histograma y los marcadores usan todos la misma
 """
 from functools import partial
 
+from pathlib import Path
+
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import QRectF, Qt
-from PyQt6.QtGui import QBrush, QColor, QPainterPath, QPen
-from PyQt6.QtWidgets import QGraphicsPathItem, QHBoxLayout, QSlider, QSplitter, QVBoxLayout, QWidget
+from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtGui import QBrush, QGuiApplication, QColor, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PyQt6.QtWidgets import QGraphicsPathItem, QHBoxLayout, QPushButton, QSlider, QToolButton, QSplitter, QVBoxLayout, QWidget
+
+from acfiacf.acf_factors import kato_points, paper_floor, sato_points
 
 from . import theme
 from .formatting import GROUP_LABELS, LOG_PARAMS, MINUS, PARAMS, axis_title, fmt_number, fmt_param, fmt_stat, unit_of
@@ -37,8 +41,35 @@ class DecimalAxis(pg.AxisItem):
         super().__init__(orientation, **kw)
         style_axis(self)
 
+    MIN_TICKS = 4  # etiquetas que tiene que tener como mínimo el eje vertical
+    MAX_DECIMALS = 3
+
+    def tickValues(self, minVal, maxVal, size):
+        """En el eje vertical lineal, al menos MIN_TICKS marcas en valores redondos (pasos de 1, 2, 2,5 o 5 por una potencia de 10).
+
+        pyqtgraph elige las marcas según la altura del gráfico, y en los gráficos bajos dejaba una sola etiqueta.
+        """
+        span = maxVal - minVal
+        if self.orientation != "left" or self.logMode or not np.isfinite(span) or span <= 0:
+            return super().tickValues(minVal, maxVal, size)
+        exp = int(np.floor(np.log10(span)))
+        for k in range(exp, exp - 3, -1):
+            for mult in (5, 2.5, 2, 1):
+                step = mult * 10.0 ** k
+                if abs(step * 10 ** self.MAX_DECIMALS - round(step * 10 ** self.MAX_DECIMALS)) > 1e-9:
+                    continue  # ese paso pide más decimales que MAX_DECIMALS y las etiquetas saldrían mal redondeadas
+                first, last = int(np.ceil(minVal / step - 1e-9)), int(np.floor(maxVal / step + 1e-9))
+                if last - first + 1 >= self.MIN_TICKS:
+                    return [(step, [i * step for i in range(first, last + 1)])]
+        return super().tickValues(minVal, maxVal, size)
+
     def tickStrings(self, values, scale, spacing):
-        return _decimal(super().tickStrings(values, scale, spacing))
+        if self.logMode:
+            return _decimal(super().tickStrings(values, scale, spacing))
+        places = min(self.MAX_DECIMALS, max(0, int(np.ceil(-np.log10(spacing * scale) - 1e-9)))) if spacing > 0 else self.MAX_DECIMALS
+        if (spacing * scale * 10 ** places) % 1 > 1e-6 and places < self.MAX_DECIMALS:  # paso de 2,5: hace falta una cifra más
+            places += 1
+        return _decimal([f"{v * scale:.{places}f}" for v in values])
 
     def logTickStrings(self, values, scale, spacing):
         """Las décadas se rotulan; las subdivisiones 2 y 5 también si entran pocas décadas."""
@@ -65,9 +96,109 @@ def set_axis_label(axis, text):
     axis.setLabel(text, **{"color": theme.AXIS, "font-size": f"{theme.FONT_HEADER_PT}pt", "font-family": theme.FONT_FAMILY})
 
 
+class ZoomViewBox(pg.ViewBox):
+    """Gráfico que no se arrastra. Sólo zoom, de un eje por vez y centrado en el cursor.
+
+    Rueda o gesto vertical: zoom en Y. Gesto horizontal, o rueda con Mayús: zoom en X. Con el cursor sobre un eje, la rueda
+    hace zoom en ese eje (eso ya lo resuelve AxisItem, que llama a wheelEvent con su eje).
+    """
+
+    STEP = 0.1  # cada clic de una flecha agrega el 10 % del rango visible
+
+    def extend(self, side, shrink=False):
+        """Amplía un solo lado del rango visible. Hacia la izquierda y hacia abajo no cruza el 0 si la vista empieza en
+        valores positivos (así no aparecen τ ni s negativos) ni pasa del mínimo de los datos; hacia la derecha y hacia
+        arriba no tiene tope."""
+        (x0, x1), (y0, y1) = self.viewRange()
+        if shrink:  # Mayús + clic: ese extremo se mueve hacia adentro
+            dx, dy = (x1 - x0) * self.STEP, (y1 - y0) * self.STEP
+            if side == "left":
+                self.setXRange(x0 + dx, x1, padding=0)
+            elif side == "right":
+                self.setXRange(x0, x1 - dx, padding=0)
+            elif side == "up":
+                self.setYRange(y0, y1 - dy, padding=0)
+            else:
+                self.setYRange(y0 + dy, y1, padding=0)
+            return
+        bounds = self.childrenBounds()
+
+        def low(v0, v1, axis):
+            n = v0 - (v1 - v0) * self.STEP
+            b = bounds[axis][0] if bounds[axis] is not None else None
+            floor = 0.0 if v0 >= 0 else b
+            return n if floor is None else max(n, min(floor, v0))
+
+        if side == "left":
+            self.setXRange(low(x0, x1, 0), x1, padding=0)
+        elif side == "right":
+            self.setXRange(x0, x1 + (x1 - x0) * self.STEP, padding=0)
+        elif side == "up":
+            self.setYRange(y0, y1 + (y1 - y0) * self.STEP, padding=0)
+        else:
+            self.setYRange(low(y0, y1, 1), y1, padding=0)
+
+    def mouseDragEvent(self, ev, axis=None):
+        ev.ignore()  # sin desplazamiento ni zoom por arrastre, tampoco desde los ejes
+
+    def wheelEvent(self, ev, axis=None):
+        if axis is None:
+            horizontal = ev.orientation() == Qt.Orientation.Horizontal or bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            axis = 0 if horizontal else 1
+        if axis == 0:  # X: zoom anclado en τ = 0 si está a la vista (si no, en el borde izquierdo), así no aparecen τ negativos
+            x0, x1 = self.viewRange()[0]
+            anchor = 0.0 if x0 <= 0 <= x1 else x0
+            s = 1.02 ** (ev.delta() * self.state["wheelScaleFactor"])
+            self.setXRange(anchor + (x0 - anchor) * s, anchor + (x1 - anchor) * s, padding=0)
+            ev.accept()
+            return
+        super().wheelEvent(ev, axis=axis)
+
+
+ARROWS = (("left", ((11, 3), (11, 13), (4, 8)), "Clic: baja el mínimo de X. Mayús + clic: lo sube"),
+          ("right", ((5, 3), (5, 13), (12, 8)), "Clic: sube el máximo de X. Mayús + clic: lo baja"),
+          ("up", ((3, 11), (13, 11), (8, 4)), "Clic: sube el máximo de Y. Mayús + clic: lo baja"),
+          ("down", ((3, 5), (13, 5), (8, 12)), "Clic: baja el mínimo de Y. Mayús + clic: lo sube"))  # triángulos en un cuadro de 16 px
+ARROW_PX = 16
+
+
+def add_axis_arrows(plot):
+    """Botoncitos en los márgenes, fuera del área de datos y de los ejes: ▲ y ▼ en una columna a la izquierda del eje Y,
+    ◀ en esa misma columna y ▶ en el margen derecho, los dos a la altura del renglón más bajo del eje X."""
+    vb = plot.getViewBox()
+    arrows = {}
+    for key, points, tip in ARROWS:
+        pm = QPixmap(ARROW_PX * 2, ARROW_PX * 2)
+        pm.setDevicePixelRatio(2)
+        pm.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(theme.TEXT_2))
+        painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in points]))
+        painter.end()
+        b = pg.ButtonItem(pixmap=pm, width=ARROW_PX, parentItem=plot)
+        b.setToolTip(tip)
+        b.setZValue(1000)
+        b.clicked.connect(partial(lambda k, _b: vb.extend(k, bool(QGuiApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)), key))
+        arrows[key] = b
+
+    def place(*_):
+        g, w = vb.geometry(), ARROW_PX
+        col = g.left() - AXIS_WIDTH - w  # columna propia, a la izquierda del título del eje Y
+        low = plot.getAxis("bottom").geometry().bottom() - w  # debajo de las etiquetas del eje X
+        pos = {"up": (col, g.top()), "down": (col, g.bottom() - w), "left": (col, low), "right": (g.right() + 2, low)}
+        for key, (x, y) in pos.items():
+            arrows[key].setPos(x, y)
+
+    vb.sigResized.connect(place)
+    plot.geometryChanged.connect(place)
+    plot.arrows = arrows
+
+
 def add_plot(layout, row, col, x_label=None, y_label=None, log_y=False, rowspan=1, colspan=1):
     """Agrega un gráfico a un GraphicsLayoutWidget con el estilo común."""
-    plot = layout.addPlot(row=row, col=col, rowspan=rowspan, colspan=colspan,
+    plot = layout.addPlot(row=row, col=col, rowspan=rowspan, colspan=colspan, viewBox=ZoomViewBox(),
                           axisItems={"left": DecimalAxis("left"), "bottom": DecimalAxis("bottom")})
     plot.setMenuEnabled(False)
     plot.hideButtons()
@@ -85,8 +216,9 @@ def add_plot(layout, row, col, x_label=None, y_label=None, log_y=False, rowspan=
         set_axis_label(bottom, x_label)
     else:
         bottom.setStyle(showValues=False, tickLength=0)
-        bottom.setHeight(6)
-    plot.layout.setContentsMargins(2, 3, 6, 2)
+        bottom.setHeight(ARROW_PX + 2)  # lugar para ◀ y ▶ debajo del gráfico
+    plot.layout.setContentsMargins(ARROW_PX + 1, 3, ARROW_PX + 2, 2)  # columnas para las flechas a cada lado
+    add_axis_arrows(plot)
     return plot
 
 
@@ -173,7 +305,7 @@ class SeriesHistogram(QWidget):
         self.title.setTextFormat(Qt.TextFormat.RichText)
         self.glw = new_layout()
         self.series = add_plot(self.glw, 0, 0, x_label=FRAME_AXIS)
-        self.hist = add_plot(self.glw, 0, 1, x_label="Cuadros")
+        self.hist = add_plot(self.glw, 0, 1, x_label="Ventanas")
         self.hist.hideAxis("left")
         self.hist.setYLink(self.series)
         self.hist.setMouseEnabled(x=False, y=True)
@@ -306,8 +438,26 @@ class SeriesHistogram(QWidget):
         self.series.setYRange(*self._y, padding=0)
 
 
+def play_segment(parent, path, t0, t1):
+    """Copia [t0, t1] s del WAV a un archivo temporal y lo reproduce. Devuelve el QSoundEffect (para detenerlo)."""
+    import tempfile
+    import soundfile as sf
+    from PyQt6.QtCore import QUrl
+    from PyQt6.QtMultimedia import QSoundEffect
+    info = sf.info(path)
+    a = max(0, int(t0 * info.samplerate))
+    b = min(info.frames, int(t1 * info.samplerate))
+    x, fs = sf.read(path, start=a, stop=b, dtype="float32", always_2d=True)
+    out = Path(tempfile.gettempdir()) / f"acfiacf_{id(parent)}.wav"  # uno por vista, así no se pisan
+    sf.write(out, x, fs, subtype="PCM_16")
+    sound = QSoundEffect(parent)
+    sound.setSource(QUrl.fromLocalFile(str(out)))
+    sound.play()
+    return sound
+
+
 class SignalView(QWidget):
-    """Envolvente de cada oído: mínimos y máximos por intervalo, con la misma escala vertical."""
+    """Envolvente de Hilbert de cada oído, con la misma escala vertical."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -316,7 +466,10 @@ class SignalView(QWidget):
         self.plots = {}
         self.items = {}
         for row, (ear, color, name) in enumerate((("L", theme.EAR_L, "izquierdo"), ("R", theme.EAR_R, "derecho"))):
-            plot = add_plot(self.glw, row, 0, x_label="Tiempo desde el comienzo del tramo [s]" if ear == "R" else None)
+            plot = add_plot(self.glw, row, 0, x_label="t [s]")
+            plot.getAxis("bottom").setHeight(34)  # mismo alto de eje en los dos, así L y R quedan del mismo tamaño
+            if ear == "L":
+                plot.getAxis("bottom").showLabel(False)
             plot.setTitle(None)
             low = plot.plot([], [], pen=pg.mkPen(color, width=0.6), antialias=True)
             high = plot.plot([], [], pen=pg.mkPen(color, width=0.6), antialias=True)
@@ -332,27 +485,41 @@ class SignalView(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 6, 8, 6)
         layout.setSpacing(4)
-        layout.addWidget(self.caption)
+        top = QHBoxLayout()
+        top.addWidget(self.caption, 1)
+        self.play_button = QToolButton()
+        self.play_button.setText("▶")
+        self.play_button.setToolTip("Escuchar el tramo analizado (otro clic lo detiene)")
+        self.play_button.clicked.connect(self.toggle_play)
+        top.addWidget(self.play_button)
+        layout.addLayout(top)
         layout.addWidget(self.glw, 1)
+        self.result = None
+        self._sound = None
         self.t = None
         self._range = None
 
+    def toggle_play(self):
+        """Reproduce el tramo analizado tal como está en el archivo; si ya suena, lo detiene."""
+        if self._sound is not None and self.play_button.text() == "■":  # isPlaying tarda en ponerse True mientras carga
+            self._sound.stop()
+            self.play_button.setText("▶")
+            return
+        if self.result is None:
+            return
+        self._sound = play_segment(self, self.result.path, *self.result.segment_s)
+        self.play_button.setText("■")
+        self._sound.playingChanged.connect(lambda: None if self._sound.isPlaying() else self.play_button.setText("▶"))
+
     def set_result(self, result):
+        self.result = result
         # envelope_t está en tiempo del archivo y las series en tiempo del tramo: acá se lleva todo al tramo.
         t = np.asarray(result.envelope_t, float) - result.segment_s[0]
         self.t = t
         peak = 0.0
         mono = result.mono
         self.plots["R"].setVisible(not mono)
-        bottom = self.plots["L"].getAxis("bottom")  # en mono el gráfico de arriba es el único y lleva el eje de tiempo
-        if mono:
-            bottom.setStyle(showValues=True, tickLength=-5)
-            bottom.setHeight(None)
-            set_axis_label(bottom, "Tiempo desde el comienzo del tramo [s]")
-        else:
-            bottom.setStyle(showValues=False, tickLength=0)
-            bottom.showLabel(False)
-            bottom.setHeight(6)
+        self.plots["L"].getAxis("bottom").showLabel(mono)  # en mono el de arriba es el único y lleva el rótulo t [s]
         for slot, ear, word in ((("L", "M", "Canal único"),) if mono else (("L", "L", "Oído izquierdo"), ("R", "R", "Oído derecho"))):
             lo, hi = result.envelope[ear]
             low, high, _ = self.items[slot]
@@ -365,9 +532,9 @@ class SignalView(QWidget):
             axis.setToolTip(word)
         self._range = ((float(t[0]), float(t[-1])), peak * 1.05 or 1.0)
         if result.calibrated:
-            self.caption.setText("Envolvente de presión: mínimos y máximos por intervalo, con la calibración aplicada, antes de ponderar.")
+            self.caption.setText("Envolvente de Hilbert de la presión, suavizada a 20 Hz, con la calibración aplicada, antes de ponderar.")
         else:
-            self.caption.setText("Envolvente de amplitud relativa al fondo de escala del WAV (sin calibrar), antes de ponderar.")
+            self.caption.setText("Envolvente de Hilbert de la amplitud, suavizada a 20 Hz, relativa al fondo de escala del WAV (sin calibrar), antes de ponderar.")
         self.reset_view()
 
     def reset_view(self):
@@ -378,7 +545,7 @@ class SignalView(QWidget):
 
 
 class FrameExplorer(QWidget):
-    """Base de las pestañas ACF e IACF: mapa, serie de factores a la derecha y detalle del cuadro elegido a la izquierda."""
+    """Base de las pestañas ACF e IACF: mapa, serie de factores a la derecha y detalle de la ventana elegida a la izquierda."""
 
     MAP_LABEL = ""
     DETAIL_MODES = None
@@ -409,7 +576,7 @@ class FrameExplorer(QWidget):
         self.slider.setMaximum(0)
         self.slider.setSingleStep(1)
         self.slider.setPageStep(10)
-        self.slider.setToolTip("Cuadro a detallar. También se elige con un clic sobre el mapa o las series.")
+        self.slider.setToolTip("Ventana a detallar. También se elige con un clic sobre el mapa o las series.")
         self.slider.valueChanged.connect(self.set_frame)
         self.frame_label = label("", "secondary")
         self.frame_label.setMinimumWidth(170)
@@ -437,9 +604,25 @@ class FrameExplorer(QWidget):
 
         slider_row = QHBoxLayout()
         slider_row.setSpacing(8)
-        slider_row.addWidget(label("Cuadro"))
+        slider_row.addWidget(label("Ventana"))
+        steps = {}
+        for arrow, step, tip in ((Qt.ArrowType.LeftArrow, -1, "Ventana anterior"), (Qt.ArrowType.RightArrow, 1, "Ventana siguiente")):
+            b = steps[step] = QToolButton()
+            b.setArrowType(arrow)
+            b.setAutoRaise(True)
+            b.setAutoRepeat(True)  # mantenido apretado sigue avanzando
+            b.setToolTip(tip + ". Mantener apretado para recorrer.")
+            b.clicked.connect(partial(lambda d, _=False: self.slider.setValue(self.slider.value() + d), step))
+        slider_row.addWidget(steps[-1])
         slider_row.addWidget(self.slider, 1)
+        slider_row.addWidget(steps[1])
         slider_row.addWidget(self.frame_label)
+        self.play_button = QToolButton()
+        self.play_button.setText("▶")
+        self.play_button.setToolTip("Escuchar la ventana que se ve: 2T centrado en s (con 2T = 2 s, de s − 1 a s + 1 s)")
+        self.play_button.clicked.connect(self.play_window)
+        slider_row.addWidget(self.play_button)
+        self._sound = None
 
         self.detail_row = QHBoxLayout()
         self.detail_row.setSpacing(8)
@@ -465,6 +648,11 @@ class FrameExplorer(QWidget):
         self.series_caption.setTextFormat(Qt.TextFormat.RichText)
         self.series_caption.setWordWrap(True)
         self.right_layout.addWidget(self.series_caption)
+        self.series_toggles = QHBoxLayout()  # botones para mostrar u ocultar cada serie; los agrega _add_series
+        self.series_toggles.setSpacing(4)
+        self.series_toggles.addWidget(label("Mostrar", "secondary"))
+        self.series_toggles.addStretch(1)
+        self.right_layout.addLayout(self.series_toggles)
         self.right_layout.addWidget(self.series_glw, 1)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -486,6 +674,22 @@ class FrameExplorer(QWidget):
 
     # --- construcción de series ----------------------------------------------------------------
 
+    def play_window(self):
+        """Reproduce el tramo de audio de la ventana elegida, sin ponderar ni calibrar."""
+        if self.result is None or self.frames is None or not self.frames.size:
+            return
+        r = self.result
+        s_center = r.segment_s[0] + float(self.frame_x[self.frames[self.frame_index]])
+        half = r.config.int_s / 2
+        if self._sound is not None:
+            self._sound.stop()
+        self._sound = play_segment(self, r.path, s_center - half, s_center + half)
+
+    def _toggle_series(self, key, visible):
+        plot = self.series_plots[key]
+        plot.setVisible(visible)
+        plot.setMaximumHeight(16777215 if visible else 0)
+
     def _add_series(self, key, title, tooltip, last=False, log=False):
         row = len(self.series_plots)
         plot = add_plot(self.series_glw, row, 0, x_label=FRAME_AXIS if last else None, y_label=title, log_y=log)
@@ -496,6 +700,12 @@ class FrameExplorer(QWidget):
             self.map_plot.setXLink(plot)
         self.series_plots[key] = plot
         self.cursors.append(cursor(plot))
+        b = QPushButton(title.split(" [")[0])
+        b.setCheckable(True)
+        b.setChecked(True)
+        b.setToolTip(f"Mostrar u ocultar el gráfico de {title}")
+        b.toggled.connect(partial(self._toggle_series, key))
+        self.series_toggles.insertWidget(self.series_toggles.count() - 1, b)
         return plot
 
     # --- interacción ---------------------------------------------------------------------------
@@ -514,7 +724,7 @@ class FrameExplorer(QWidget):
                 return
 
     def select_time(self, x):
-        """Elige el cuadro guardado más cercano a x [s]."""
+        """Elige la ventana guardada más cercana a x [s]."""
         if self.frames is None or self.frames.size == 0:
             return
         i = int(np.argmin(np.abs(self.frame_x[self.frames] - x)))
@@ -566,19 +776,26 @@ class FrameExplorer(QWidget):
 class AcfView(FrameExplorer):
     DEFAULT_LIMIT = 25.0
     LIMIT_MAX = 2000.0
-    LIMIT_LABEL = "Límite de τ [ms]"
+    LIMIT_LABEL = "Mostrar hasta τ [ms]"
     LIMIT_TIP = "Hasta qué retardo se muestran el correlograma y el detalle"
     COLOR_LABEL = "φ"
     COLOR_MAX = 0.3  # φ en señales reales rara vez pasa de 0,4 fuera del origen; con ±1 el mapa queda en blanco
-    DETAIL_TITLE = "NACF del cuadro"
+    DETAIL_TITLE = "NACF de la ventana"
     DETAIL_LABEL = "φ(τ)"
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.ear = "L"
         self.mode = Segmented((("lin", "Lineal"), ("db", "dB")))
-        self.mode.setToolTip("Lineal: φ(τ). dB: 10·log10|φ(τ)|, con la recta de regresión de τe y la línea de −10 dB.")
+        self.mode.setToolTip("Lineal: φ(τ). dB: 10·log10|φ(τ)|, con los máximos que entran en la regresión de τe (cuadrados verdes), "
+                             "la recta ajustada y la línea de −10 dB.")
+        self.mode.set_value("db")  # por defecto en dB, para ver la envolvente y la recta de τe
         self.mode.changed.connect(lambda _: self._mode_changed())
+        self.fit = Segmented((("sato", "Recta iterativa"), ("kato", "Recta Kato")))
+        self.fit.setToolTip("Qué regresión de τe se dibuja en dB: el iterativo de Sato y Wu (2011) o el método de Kato "
+                            "(picos en múltiplos de τ1 entre φ1 y φ1 − 5 dB, hasta 100 ms).")
+        self.fit.changed.connect(lambda _: self._mode_changed())
+        self.detail_row.addWidget(self.fit)
         self.detail_row.addWidget(self.mode)
 
         p = PARAMS
@@ -604,6 +821,7 @@ class AcfView(FrameExplorer):
         self.ten_db.label.setFont(theme.base_font(TICK_PT))
         self.detail.addItem(self.ten_db, ignoreBounds=True)
         self.reg_line = self.detail.plot([], [], pen=pg.mkPen(theme.ACCENT, width=1.4), antialias=True)
+        self.reg_points = dots(self.detail, theme.FIT, 9, symbol="s")  # los máximos por los que pasa la recta
         self.taue_marker = dots(self.detail, theme.ACCENT, 8, symbol="d")
         self.taue_text = self._text()
 
@@ -675,18 +893,27 @@ class AcfView(FrameExplorer):
         wphi = float(s["wphi0_ms"][frame])
         direct = R == 0
         db = self.mode.value() == "db"
-        method = "directo, φ < 0,1" if direct else f"R = {fmt_number(R, 3)}, Δ = {fmt_number(delta, 0)} ms"
-        if self.result.config.taue_method == "kato":  # la recta guardada es la de Sato: en este modo no se dibuja
-            direct = not np.isfinite(float(s["taue_kato_ms"][frame]))
-            method = "directo, φ < 0,1" if direct else "Kato"
-            slope = intercept = float("nan")
+        method = "directo, φ < 0,1" if direct else f"R = {fmt_number(R, 3)}, Δ = {fmt_number(delta, 1)} ms"
+        fs = self.result.fs
+        lg = 10 * np.log10(np.maximum(np.abs(phi), 1e-12))
+        if self.fit.value() == "kato":  # la recta guardada es la de Sato: la de Kato se rehace con sus puntos
+            te = float(s["taue_kato_ms"][frame])
+            direct = not np.isfinite(te)
+            pts_t, pts_v = kato_points(phi, fs)
+            slope, intercept = np.polyfit(pts_t, pts_v, 1) if pts_t.size >= 2 else (float("nan"), float("nan"))
+            method = (f"Kato sin recta, {pts_t.size} pico" if direct else
+                      f"Kato, {pts_t.size} picos, R = {fmt_number(float(s['taue_kato_R'][frame]), 3)}")
+        else:
+            skip = not self.result.config.taue_first_window
+            floor_db = paper_floor(phi, fs) if self.result.config.taue_paper_filter else None
+            pts_t, pts_v = sato_points(lg, fs, delta / 1000, skip, floor_db) if not direct else (np.array([]), np.array([]))
         te_text = f"{fmt_param('taue_ms', te)} ms"
         self.values_label.setText(f"τ1 = {fmt_param('tau1_ms', t1)} ms · φ1 = {fmt_param('phi1', p1)} · "
                                   f"Wφ(0) = {fmt_param('wphi0_ms', wphi)} ms · τe = {te_text} ({method})")
         if db:
             y = 10 * np.log10(np.maximum(np.abs(phi), 1e-12))
             set_axis_label(self.detail.getAxis("left"), "10·log10|φ(τ)| [dB]")
-            self.detail.setYRange(-30, 1.5, padding=0)
+            self.detail.setYRange(-32, 2, padding=0)  # margen para que entren las etiquetas de 0 y de −30 dB
         else:
             y = phi
             set_axis_label(self.detail.getAxis("left"), "φ(τ)")
@@ -714,21 +941,23 @@ class AcfView(FrameExplorer):
             self.taue_marker.setData([], [])
         self.taue_text.setVisible(bool(has_taue))
         if db and not direct and np.isfinite(slope) and np.isfinite(intercept):
-            end = max(self.limit, te if np.isfinite(te) else 0.0)
+            end = max(self.limit, te if np.isfinite(te) else 0.0, float(tau[-1]))  # hasta el último retardo guardado, para que cubra todos los puntos al ampliar
             tt = np.array([0.0, min(end, self.LIMIT_MAX)])
             self.reg_line.setData(tt, slope * tt / 1000 + intercept)
+            self.reg_points.setData(pts_t * 1000, pts_v)
         else:
             self.reg_line.setData([], [])
+            self.reg_points.setData([], [])
 
 
 class IacfView(FrameExplorer):
     DEFAULT_LIMIT = 5.0
     LIMIT_MAX = 10.0
-    LIMIT_LABEL = "Límite de |τ| [ms]"
+    LIMIT_LABEL = "Mostrar hasta |τ| [ms]"
     LIMIT_TIP = "Hasta qué retardo, a cada lado, se muestran el mapa y el detalle. La IACF se guarda hasta ±10 ms."
     COLOR_LABEL = "φLR"
     COLOR_MAX = 0.5
-    DETAIL_TITLE = "IACF del cuadro"
+    DETAIL_TITLE = "IACF de la ventana"
     DETAIL_LABEL = "φLR(τ)"
 
     def __init__(self, parent=None):

@@ -189,7 +189,7 @@ def test_exportacion(tmp_path):
     ancho = pd.read_csv(tmp_path / "ancho.csv", encoding="utf-8-sig")
     assert len(ancho) == 1 and "A_IACF_tau_iacc_ms_p90_p10" in ancho.columns and ancho.lugar[0] == "Mesitas"
     assert len(paths) == 2 and "L_tau1_ms" in pd.read_csv(paths[0], encoding="utf-8-sig").columns
-    assert len(summary_rows(r)) == 2 * (3 * 10 + 4)
+    assert len(summary_rows(r)) == 2 * (3 * 15 + 4)
 
 
 def test_mono_igual_al_oido_izquierdo_de_un_estereo(tmp_path):
@@ -234,7 +234,7 @@ def test_mono_calibracion_y_exportacion(tmp_path):
     paths = write_series_csv(r, tmp_path / "series")
     write_excel([r], tmp_path / "r.xlsx")
     largo = pd.read_csv(tmp_path / "largo.csv", encoding="utf-8-sig")
-    assert set(largo.canal) == {"M"} and len(largo) == len(summary_rows(r)) == 10
+    assert set(largo.canal) == {"M"} and len(largo) == len(summary_rows(r)) == 15
     ancho = pd.read_csv(tmp_path / "ancho.csv", encoding="utf-8-sig")
     assert "A_M_tau1_ms_range" in ancho.columns and not any("IACF" in c for c in ancho.columns)
     serie = pd.read_csv(paths[0], encoding="utf-8-sig")
@@ -279,7 +279,7 @@ def test_exportacion_excel_con_numeros_reales(tmp_path):
     fila = next(f for f in filas[1:] if f[col["ponderacion"]] == "A" and f[col["canal"]] == "IACF" and f[col["parametro"]] == "iacc")
     assert isinstance(fila[col["range"]], float)  # número y no texto: Excel no depende de la coma o el punto regional
     assert fila[col["range"]] == pytest.approx(r.by_weighting["A"].summary["IACF"]["iacc"]["range"])
-    assert len(filas) == 1 + 2 * (3 * 10 + 4)
+    assert len(filas) == 1 + 2 * (3 * 15 + 4)
     series = list(book["s A"].iter_rows(values_only=True))
     col = {name: i for i, name in enumerate(series[0])}
     s = r.by_weighting["A"].acf["L"]["phi1"]
@@ -332,7 +332,7 @@ def test_grabacion_real_contra_matlab(tmp_path, nombre):
     x, fs = sf.read(GRABACIONES / f"{nombre}.wav", always_2d=True, dtype="int16")
     p = tmp_path / "recorte.wav"
     sf.write(p, x[: 60 * fs], fs, subtype="PCM_16")
-    r = analyze_recording(p, AnalysisConfig(weightings=("A", "Z"), demean="frame"))
+    r = analyze_recording(p, AnalysisConfig(weightings=("A", "Z"), demean="frame", width_method="matlab", taue_paper_filter=False, taue_fine_deltas=False))  # τe como calculatetaue.m
     for w, pond in (("A", 1), ("Z", 0)):
         wr = r.by_weighting[w]
         for ear in "LR":

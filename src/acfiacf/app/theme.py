@@ -31,6 +31,7 @@ CURVE = "#2B2B2B"
 CURVE_2 = "#8C8C88"
 EAR_L = "#2F5573"
 EAR_R = "#A1563A"
+FIT = "#4F7A3A"  # máximos que entran en la regresión de τe
 AXIS = "#3C3C3C"
 GRID_ALPHA = 0.10
 HIST_FILL = "#C9C9C5"

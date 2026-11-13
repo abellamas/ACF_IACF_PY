@@ -10,7 +10,7 @@ import soundfile as sf
 from PyQt6.QtCore import QEventLoop, QSettings, QTimer
 from PyQt6.QtWidgets import QApplication
 
-from acfiacf.analysis import STATS
+from acfiacf.app.tables import SHOWN_STATS
 from acfiacf.app import theme
 from acfiacf.app.formatting import fmt_number, fmt_param, fmt_stat, parse_number
 from acfiacf.app.main_window import MainWindow
@@ -97,7 +97,7 @@ def test_analisis_tablas_y_exportacion(window, tmp_path):
         if group == "M":
             assert table.isRowHidden(row)  # el grupo mono no aparece en una medición estéreo
             continue
-        for col, stat in enumerate(STATS, start=2):
+        for col, stat in enumerate(SHOWN_STATS, start=2):
             item = table.item(row, col)
             value = wr.summary[group][key][stat]
             assert item.text() == fmt_stat(key, stat, value)
@@ -144,7 +144,7 @@ def test_analisis_tablas_y_exportacion(window, tmp_path):
     fila = largo[(largo.ponderacion == "A") & (largo.canal == "IACF") & (largo.parametro == "iacc")].iloc[0]
     assert fila["median"] == pytest.approx(wr.summary["IACF"]["iacc"]["median"], rel=1e-4)
     assert len(pd.read_csv(tmp_path / "ancho.csv", encoding="utf-8-sig")) == 1
-    assert len(series) == 2 and all(p.exists() for p in series)
+    assert len(series) == 1 and all(p.exists() for p in series)
     assert (tmp_path / "grafico.png").stat().st_size > 0
     assert "kHz" in window.status_info.text()
 
@@ -169,7 +169,7 @@ def test_grabacion_mono_sin_iacf_y_mezcla_con_estereo(window, tmp_path):
     for (group, key), row in table.row_of.items():
         assert table.isRowHidden(row) == (group != "M")
         if group == "M":
-            assert table.item(row, 4).text() == fmt_stat(key, "median", wr.summary["M"][key]["median"])
+            assert table.item(row, 3).text() == fmt_stat(key, "median", wr.summary["M"][key]["median"])
     key_data = window.summary_tab.key_data
     assert key_data.values[("leq", "L", "")].text() == fmt_number(wr.leq_db["M"], 1)
     assert key_data.row_labels[("leq", "L")].text() == "Mono"
@@ -259,3 +259,30 @@ def test_calibracion(window, tmp_path):
     assert window.calibration.calibration is not None
     assert fmt_number(20 * np.log10(0.1 / np.sqrt(2)), 2) in window.calibration.state_label.text()
     window.calibration.wait()
+
+
+def test_duplicar_con_otro_2T(window, tmp_path):
+    """La copia usa su propio 2T y el resultado lleva ese 2T en el nombre."""
+    window.add_files([str(_wav(tmp_path / "a.wav"))])
+    _params(window)
+    panel = window.recordings
+    panel.table.selectRow(0)
+    panel.duplicate_selected()
+    assert len(panel.recordings) == 2 and panel.recordings[0].path == panel.recordings[1].path
+    panel.table.item(1, 4).setText("1")
+    assert panel.recordings[1].int_s == 1.0 and panel.recordings[1].name.endswith("(2T 1 s)")
+    panel.table.clearSelection()
+    assert _run(window) is False
+    ints = [window.results[r.id].config.int_s for r in panel.recordings]
+    assert ints[1] == 1.0 and ints[0] != 1.0  # el original sigue con el 2T de los parámetros
+
+
+def test_buscar_2T_muestra_el_resultado(window, tmp_path, monkeypatch):
+    """Al terminar la búsqueda tiene que abrirse el diálogo (cerrar la barra de progreso no cuenta como cancelar)."""
+    import acfiacf.analysis as an
+    window.add_files([str(_wav(tmp_path / "a.wav"))])
+    monkeypatch.setattr(an, "search_window", lambda *a, **k: ([], None))
+    shown = []
+    monkeypatch.setattr(window, "_show_window_choice", lambda *a: shown.append(a))
+    window.search_window()
+    assert len(shown) == 1

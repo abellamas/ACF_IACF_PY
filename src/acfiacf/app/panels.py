@@ -25,7 +25,7 @@ STATE_DONE = "Lista"
 STATE_ERROR = "Error"
 STATE_CANCELLED = "Cancelada"
 
-COL_FILE, COL_PLACE, COL_START, COL_DURATION, COL_STATE = range(5)
+COL_FILE, COL_PLACE, COL_START, COL_DURATION, COL_INT, COL_STATE = range(6)
 NO_DURATION = "—"
 
 
@@ -40,10 +40,12 @@ class Recording:
     sonometer: str = ""
     state: str = STATE_PENDING
     detail: str = ""
+    int_s: float | None = None  # 2T propio de esta fila; None usa el de los parámetros
 
     @property
     def name(self):
-        return Path(self.path).stem
+        stem = Path(self.path).stem
+        return stem if self.int_s is None else f"{stem} (2T {fmt_input(self.int_s)} s)"
 
 
 class _NumberDelegate(QStyledItemDelegate):
@@ -71,20 +73,21 @@ class RecordingsPanel(QWidget):
         self.recordings = []
         self._next_id = 1
 
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["Archivo", "Lugar", "Inicio\n[s]", "Duración\n[s]", "Estado"])
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["Archivo", "Lugar", "Inicio\n[s]", "Duración\n[s]", "2T\n[s]", "Estado"])
         self.table.setObjectName("recordings")
         tips = {COL_START: "Comienzo del tramo a analizar, en segundos desde el inicio del archivo",
-                COL_DURATION: "Duración del tramo en segundos. Con la raya se analiza hasta el final del archivo."}
+                COL_DURATION: "Duración del tramo en segundos. Con la raya se analiza hasta el final del archivo.",
+                COL_INT: "2T propio de esta fila. Con la raya usa el 2T de los parámetros. Sirve para analizar el mismo archivo con dos ventanas (botón Duplicar)."}
         for col, tip in tips.items():
             self.table.horizontalHeaderItem(col).setToolTip(tip)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(COL_FILE, QHeaderView.ResizeMode.Stretch)
-        for col, width in ((COL_PLACE, 74), (COL_START, 46), (COL_DURATION, 70), (COL_STATE, 66)):
+        for col, width in ((COL_PLACE, 74), (COL_START, 46), (COL_DURATION, 70), (COL_INT, 40), (COL_STATE, 66)):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.table.setColumnWidth(col, width)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        for col in (COL_START, COL_DURATION):
+        for col in (COL_START, COL_DURATION, COL_INT):
             self.table.horizontalHeaderItem(col).setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table.setItemDelegateForColumn(col, _NumberDelegate(self.table))
         header.setHighlightSections(False)
@@ -108,22 +111,28 @@ class RecordingsPanel(QWidget):
         self.remove_button.setToolTip("Quitar de la lista las grabaciones seleccionadas (Supr)")
         self.remove_button.clicked.connect(self.remove_selected)
         self.remove_button.setEnabled(False)
+        self.duplicate_button = QPushButton("Duplicar")
+        self.duplicate_button.setToolTip("Copia las filas seleccionadas para analizar el mismo archivo con otro 2T: escribilo en la columna 2T de la copia")
+        self.duplicate_button.clicked.connect(self.duplicate_selected)
+        self.duplicate_button.setEnabled(False)
         self.import_button = QPushButton("Importar lista…")
         self.import_button.setToolTip("Leer un CSV con columnas archivo, lugar, sonometro, inicio_s, duracion_s y nota (Ctrl+I)")
         self.import_button.clicked.connect(self.import_requested)
         self.table.itemSelectionChanged.connect(lambda: self.remove_button.setEnabled(bool(self.selected_ids())))
+        self.table.itemSelectionChanged.connect(lambda: self.duplicate_button.setEnabled(bool(self.selected_ids())))
 
         buttons = QHBoxLayout()
         buttons.setSpacing(4)
         buttons.addWidget(self.add_button)
         buttons.addWidget(self.remove_button)
+        buttons.addWidget(self.duplicate_button)
         buttons.addStretch(1)
         buttons.addWidget(self.import_button)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
-        layout.addWidget(section_title("Grabaciones"))
+        layout.addWidget(section_title("Audios"))
         layout.addWidget(self.table)
         layout.addLayout(buttons)
 
@@ -140,6 +149,17 @@ class RecordingsPanel(QWidget):
         self._append_row(rec)
         self.changed.emit()
         return rec
+
+    def duplicate_selected(self):
+        """Copia de cada fila seleccionada, con el mismo archivo y tramo; el 2T se elige en la copia."""
+        for rec_id in self.selected_ids():
+            r = self.by_id(rec_id)
+            rec = Recording(self._next_id, r.path, r.place, r.start_s, r.duration_s, r.note, r.sonometer, int_s=r.int_s)
+            self._next_id += 1
+            self.recordings.append(rec)
+            self._append_row(rec)
+        self.changed.emit()
+        self.message.emit("Copia agregada al final de la lista: escribí su 2T en la columna 2T.")
 
     def import_csv(self, csv_path, folder):
         """Lee la lista. Devuelve (agregadas, ya estaban, nombres que no están en la carpeta, filas con errores)."""
@@ -214,7 +234,8 @@ class RecordingsPanel(QWidget):
         file_item.setToolTip(tip)
         self.table.setItem(row, COL_FILE, file_item)
         self.table.setItem(row, COL_PLACE, QTableWidgetItem(rec.place))
-        for col, text in ((COL_START, fmt_input(rec.start_s)), (COL_DURATION, self._duration_text(rec.duration_s))):
+        for col, text in ((COL_START, fmt_input(rec.start_s)), (COL_DURATION, self._duration_text(rec.duration_s)),
+                          (COL_INT, self._duration_text(rec.int_s))):
             item = QTableWidgetItem(text)
             item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table.setItem(row, col, item)
@@ -262,10 +283,21 @@ class RecordingsPanel(QWidget):
                 changed = value != rec.duration_s
                 rec.duration_s = value
                 item.setText(self._duration_text(value))
+            elif col == COL_INT:
+                value = None if text in ("", NO_DURATION, "-") else parse_number(text)
+                if value is not None and value <= 0:
+                    raise ValueError(text)
+                changed = value != rec.int_s
+                rec.int_s = value
+                item.setText(self._duration_text(value))
+                self.table.item(row, COL_FILE).setText(rec.name)
             else:
                 return
         except ValueError:
-            if col == COL_START:
+            if col == COL_INT:
+                item.setText(self._duration_text(rec.int_s))
+                self.message.emit("2T: escribí los segundos con un número mayor que 0, o dejalo vacío para usar el de los parámetros.")
+            elif col == COL_START:
                 item.setText(fmt_input(rec.start_s))
                 self.message.emit("Inicio: escribí los segundos con un número mayor o igual a 0, por ejemplo 12,5.")
             else:
@@ -486,13 +518,13 @@ class ParametersPanel(QWidget):
         self.int_s = NumberEdit(d.int_s)
         self.int_s.setToolTip("Duración de la ventana de integración de la ACF")
         self.step_s = NumberEdit(d.step_s)
-        self.step_s.setToolTip("Desplazamiento entre cuadros de la ACF")
+        self.step_s.setToolTip("Desplazamiento entre ventanas de la ACF")
         self.tmax_ms = NumberEdit(d.tmax_s * 1000)
         self.tmax_ms.setToolTip("Retardo máximo de la ACF. La regresión de τe usa hasta 200 ms.")
         self.iacf_int_s = NumberEdit(d.int_s)
         self.iacf_int_s.setToolTip("Duración de la ventana de integración de la IACF")
         self.iacf_step_s = NumberEdit(d.step_s)
-        self.iacf_step_s.setToolTip("Desplazamiento entre cuadros de la IACF")
+        self.iacf_step_s.setToolTip("Desplazamiento entre ventanas de la IACF")
         self.iacf_same = QCheckBox("Igual que ACF")
         self.iacf_same.setChecked(True)
         self.iacf_same.toggled.connect(self._iacf_toggled)
@@ -506,18 +538,18 @@ class ParametersPanel(QWidget):
         self.eq_dpa = QCheckBox("FIR de los DPA 4060")
         self.eq_dpa.setChecked(d.eq_dpa)
         self.eq_dpa.setToolTip("Filtro de fase mínima promedio de los dos micrófonos. Vale 0 dB en 1 kHz, así que no mueve la calibración.")
-        self.demean = QComboBox()
-        self.demean.addItem("Una vez, a toda la señal", "global")
-        self.demean.addItem("En cada cuadro, como Sato", "frame")
-        self.demean.setCurrentIndex(0 if d.demean == "global" else 1)
         self.r_min = NumberEdit(d.r_min)
         self.r_min.setToolTip("R mínimo para contar una regresión de τe como buena (Sato y Wu 2011)")
-        self.taue_method = QComboBox()
-        self.taue_method.addItem("Sato y Wu (2011), iterativo", "sato")
-        self.taue_method.addItem("Kato et al. (2006) + directo", "kato")
-        self.taue_method.setCurrentIndex(0 if d.taue_method == "sato" else 1)
-        self.taue_method.setToolTip("Define la fila τe, (τe)min y (2T)r. Las demás variantes se calculan y se muestran siempre. "
-                                    "Sato y Wu está validado contra MATLAB; la implementación de Kato no tiene esa referencia.")
+        self.taue_paper = QCheckBox("Descartar picos bajo φ1 − 5 dB (Δτ ≥ 20 ms)")
+        self.taue_paper.setChecked(d.taue_paper_filter)
+        self.taue_paper.setToolTip("Regla de Sato y Wu (2011, p. 435, paso 3): con Δτ de 20 a 50 ms entran siempre los tres primeros "
+                                   "picos y los siguientes sólo si superan la amplitud en τ1 menos 5 dB. calculatetaue.m no la aplica: "
+                                   "destildado es el método validado contra MATLAB.")
+        self.taue_first = QCheckBox("Tomar el primer Δτ")
+        self.taue_first.setChecked(d.taue_first_window)
+        self.taue_first.setToolTip("Sólo cambia el método de Sato y Wu. Sin tildar, la regresión omite el intervalo de 0 a Δτ, como Sato "
+                                   "(2011, p. 434). Tildado, entra también el origen (τ = 0, 0 dB), como en la regla de 0 a −5 dB de "
+                                   "Ando (1998) y Soeta (2015). Tildado deja de ser el método validado contra MATLAB.")
 
         self.mintau1_ms = NumberEdit(d.mintau1_s * 1000)
         self.mintau1_ms.setToolTip("Comienzo de la búsqueda del primer pico mayor. Se busca además después del primer cruce por cero.")
@@ -525,11 +557,6 @@ class ParametersPanel(QWidget):
         self.maxtau1_ms.setToolTip("Fin de la búsqueda del primer pico mayor")
         self.wphi_level = NumberEdit(d.wphi_level)
         self.wphi_level.setToolTip("Nivel de φ al que se mide Wφ(0). Por defecto 0,5.")
-        self.width_method = QComboBox()
-        self.width_method.addItem("MATLAB de Sato", "matlab")
-        self.width_method.addItem("Interpolado", "interp")
-        self.width_method.setCurrentIndex(0 if d.width_method == "matlab" else 1)
-        self.width_method.setToolTip("MATLAB de Sato: sin interpolar, como iacffactor.m. Interpolado: lineal en los dos cruces de 0,9·IACC.")
 
         matrix = QGridLayout()
         matrix.setContentsMargins(0, 0, 0, 0)
@@ -567,16 +594,15 @@ class ParametersPanel(QWidget):
         form.addLayout(weights, 0, 1)
         form.addWidget(label("EQ"), 1, 0)
         form.addWidget(self.eq_dpa, 1, 1)
-        form.addWidget(label("Resta media"), 2, 0)
-        form.addWidget(self.demean, 2, 1)
         form.addWidget(label("Rmín"), 3, 0)
         r_row = QHBoxLayout()
         self.r_min.setFixedWidth(64)
         r_row.addWidget(self.r_min)
         r_row.addStretch(1)
         form.addLayout(r_row, 3, 1)
-        form.addWidget(label("Método de τe"), 4, 0)
-        form.addWidget(self.taue_method, 4, 1)
+        form.addWidget(label("τe Sato"), 4, 0)
+        form.addWidget(self.taue_first, 4, 1)
+        form.addWidget(self.taue_paper, 5, 1)
 
         self.advanced_toggle = QToolButton()
         self.advanced_toggle.setObjectName("disclosure")
@@ -604,8 +630,6 @@ class ParametersPanel(QWidget):
             box.addWidget(widget)
             box.addStretch(1)
             adv.addLayout(box, row, 1)
-        adv.addWidget(label("WIACC"), 3, 0)
-        adv.addWidget(self.width_method, 3, 1)
         adv_reset = QHBoxLayout()
         adv_reset.addStretch(1)
         adv_reset.addWidget(self.reset_button)
@@ -647,13 +671,12 @@ class ParametersPanel(QWidget):
         self.weight_a.setChecked("A" in d.weightings)
         self.weight_z.setChecked("Z" in d.weightings)
         self.eq_dpa.setChecked(d.eq_dpa)
-        self.demean.setCurrentIndex(0 if d.demean == "global" else 1)
         self.r_min.set_value(d.r_min)
-        self.taue_method.setCurrentIndex(0 if d.taue_method == "sato" else 1)
+        self.taue_first.setChecked(d.taue_first_window)
+        self.taue_paper.setChecked(d.taue_paper_filter)
         self.mintau1_ms.set_value(d.mintau1_s * 1000)
         self.maxtau1_ms.set_value(d.maxtau1_s * 1000)
         self.wphi_level.set_value(d.wphi_level)
-        self.width_method.setCurrentIndex(0 if d.width_method == "matlab" else 1)
 
     def read_config(self):
         """Devuelve (config, errores, avisos). Con errores, config es None y los campos quedan marcados."""
@@ -696,6 +719,8 @@ class ParametersPanel(QWidget):
             check(self.tmax_ms, tmax_ms > 0, "τmax tiene que ser mayor que 0.")
             if 0 < tmax_ms < 200:
                 hints.append("Con τmax menor que 200 ms, la regresión de τe usa menos puntos.")
+            if int_s is not None and int_s > 0 and tmax_ms > 0:
+                check(self.tmax_ms, tmax_ms / 1000 < int_s, "τmax tiene que ser menor que 2T: la ACF de una ventana no tiene retardos más largos que la ventana.")
         if iacf_int is not None:
             check(self.iacf_int_s, iacf_int > 0, "2T de IACF tiene que ser mayor que 0.")
         if iacf_step is not None:
@@ -721,8 +746,8 @@ class ParametersPanel(QWidget):
             return None, errors, hints
         config = AnalysisConfig(int_s=int_s, step_s=step_s, tmax_s=tmax_ms / 1000, iacf_int_s=iacf_int, iacf_step_s=iacf_step,
                                 weightings=weightings, mintau1_s=min_t1 / 1000, maxtau1_s=max_t1 / 1000, wphi_level=level,
-                                width_method=self.width_method.currentData(), demean=self.demean.currentData(),
-                                eq_dpa=self.eq_dpa.isChecked(), r_min=r_min, taue_method=self.taue_method.currentData())
+                                eq_dpa=self.eq_dpa.isChecked(), r_min=r_min,
+                                taue_first_window=self.taue_first.isChecked(), taue_paper_filter=self.taue_paper.isChecked())
         return config, [], hints
 
     # --- memoria entre sesiones ----------------------------------------------------------------
@@ -730,9 +755,8 @@ class ParametersPanel(QWidget):
     def state(self):
         return dict(int_s=self.int_s.text(), step_s=self.step_s.text(), tmax_ms=self.tmax_ms.text(), iacf_same=self.iacf_same.isChecked(),
                     iacf_int_s=self.iacf_int_s.text(), iacf_step_s=self.iacf_step_s.text(), a=self.weight_a.isChecked(),
-                    z=self.weight_z.isChecked(), eq=self.eq_dpa.isChecked(), demean=self.demean.currentData(), taue=self.taue_method.currentData(), r_min=self.r_min.text(),
-                    mintau1=self.mintau1_ms.text(), maxtau1=self.maxtau1_ms.text(), wphi=self.wphi_level.text(),
-                    width=self.width_method.currentData(), advanced=self.advanced_toggle.isChecked())
+                    z=self.weight_z.isChecked(), eq=self.eq_dpa.isChecked(), taue_first=self.taue_first.isChecked(), taue_paper=self.taue_paper.isChecked(), r_min=self.r_min.text(),
+                    mintau1=self.mintau1_ms.text(), maxtau1=self.maxtau1_ms.text(), wphi=self.wphi_level.text(), advanced=self.advanced_toggle.isChecked())
 
     def restore(self, s):
         for key, edit in (("int_s", self.int_s), ("step_s", self.step_s), ("tmax_ms", self.tmax_ms), ("iacf_int_s", self.iacf_int_s),
@@ -744,14 +768,7 @@ class ParametersPanel(QWidget):
         self.weight_a.setChecked(bool(s.get("a", True)))
         self.weight_z.setChecked(bool(s.get("z", False)))
         self.eq_dpa.setChecked(bool(s.get("eq", False)))
-        i = self.demean.findData(s.get("demean"))
-        if i >= 0:
-            self.demean.setCurrentIndex(i)
-        i = self.taue_method.findData(s.get("taue"))
-        if i >= 0:
-            self.taue_method.setCurrentIndex(i)
-        i = self.width_method.findData(s.get("width"))
-        if i >= 0:
-            self.width_method.setCurrentIndex(i)
+        self.taue_first.setChecked(bool(s.get("taue_first", False)))
+        self.taue_paper.setChecked(bool(s.get("taue_paper", True)))
         self.advanced_toggle.setChecked(bool(s.get("advanced", False)))
 

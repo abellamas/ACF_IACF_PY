@@ -9,12 +9,15 @@ Es una reimplementación: el script original (`codigos/EQ_DPA/eq_dpa.py`) está 
 El mismo filtro se aplica a los dos oídos, así que no agrega diferencia interaural (la IACF no cambia por el retardo).
 Vale 0 dB en 1 kHz, así que la calibración con el tono de 94 dB sigue valiendo después de ecualizar.
 """
+import sys
 from pathlib import Path
 
 import numpy as np
 from scipy.signal import fftconvolve
 
-CURVES_DIR = Path(__file__).resolve().parents[2] / "data" / "dpa4060"
+# en el .exe (PyInstaller) los datos van dentro del ejecutable, en sys._MEIPASS
+_BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+CURVES_DIR = _BASE / "data" / "dpa4060"
 
 
 def load_curves(folder=CURVES_DIR):

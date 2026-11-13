@@ -83,6 +83,24 @@ def test_taue_sobre_acf_exacta(f0, te):
     assert r.r > 0.99
 
 
+def test_taue_primera_ventana():
+    """skip_first=False agrega el origen (0 s, 0 dB) como un punto más de la regresión de Sato."""
+    from acfiacf.acf_factors import regression_points
+
+    ex = th.resonator_acf(500, 0.02, FS, 8820)
+    lg = 10 * np.log10(np.maximum(np.abs(ex), 1e-12))
+    t_sin, _ = regression_points(lg, FS, 0.005, 9)
+    t_con, v_con = regression_points(lg, FS, 0.005, 9, skip_first=False)
+    assert len(t_con) == len(t_sin) + 1 and t_con[0] == 0 and v_con[0] == 0
+    assert tau_e(ex, FS, skip_first=False).taue == pytest.approx(0.02, rel=2e-3)  # una sola pendiente: da lo mismo
+    # Caída rápida y después picos lentos: el origen es un punto entre diez y la recta sigue en los picos lentos,
+    # así que tau_e casi no cambia (60,2 a 61,2 ms) y R baja. Incluir la primera ventana no lo convierte en Kato.
+    dos = 0.6 * th.resonator_acf(1500, 0.003, FS, 8820) + 0.4 * th.resonator_acf(60, 0.1, FS, 8820)
+    sin, con = tau_e(dos, FS), tau_e(dos, FS, skip_first=False)
+    assert sin.taue == pytest.approx(0.0602, rel=0.01)
+    assert con.taue == pytest.approx(sin.taue, rel=0.05) and con.r < sin.r
+
+
 def test_taue_sobre_senal_resonador():
     """Con ruido de estimación el valor fluctúa: la mediana de varias realizaciones sí es fiable."""
     vals = []
@@ -118,6 +136,19 @@ def test_tau_e_kato_exponencial():
     a = te / np.log(10)
     tau = np.arange(int(0.2 * fs)) / fs
     phi = np.exp(-tau / a) * np.cos(2 * np.pi * f0 * tau)
-    t, n = tau_e_kato(phi, fs, 1 / f0)
+    t, n = tau_e_kato(phi, fs)  # τ1 lo busca el método (Sato y Wu 2011)
     assert n >= 3
     assert abs(t - te) / te < 0.03
+
+
+def test_filtro_del_paper_en_delta_largo():
+    """Sato y Wu (2011, p. 435): con Δτ ≥ 20 ms los tres primeros picos entran siempre y los siguientes sólo sobre el límite."""
+    from acfiacf.acf_factors import regression_points
+
+    fs = 1000
+    lg = np.full(200, -30.0)
+    for k, v in enumerate((-2, -4, -6, -8, -20, -3, -25, -4, -30), start=1):
+        lg[k * 20 + 5] = v
+    t_all, _ = regression_points(lg, fs, 0.02, 9)
+    t_f, v_f = regression_points(lg, fs, 0.02, 9, floor_db=-7.0)
+    assert len(t_all) == 9 and list(v_f) == [-2, -4, -6, -3, -4]  # los tres primeros siempre, después sólo > −7 dB

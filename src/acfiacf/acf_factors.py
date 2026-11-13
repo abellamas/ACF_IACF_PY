@@ -66,34 +66,62 @@ class TauE(NamedTuple):
     intercept: float = np.nan  # ordenada al origen de la recta [dB]
 
 
-def regression_points(lg, fs, delta, n_win):
+def regression_points(lg, fs, delta, n_win, skip_first=True, floor_db=None):
     """Máximos locales de lg = 10log10|phi| en ventanas de ancho delta.
 
     Ventanas [i*delta, (i+1)*delta) para i = 1..n_win (la primera, [0, delta), se omite
     como en Sato). Los límites se truncan con floor, igual que regpoints.m (con round, algún
     máximo del borde cambiaba de ventana). Devuelve (taus [s], valores [dB]).
+
+    skip_first=False agrega la primera ventana, [0, delta). Su máximo es siempre el origen (tau = 0, 0 dB),
+    porque phi(0) = 1 es el máximo de la ACF normalizada. Sato y Wu (2011, p. 434) la omiten porque algunos
+    cuadros tienen un pico prominente en tau = 0; Ando (1998, p. 12) y Soeta (2015, p. 56) ajustan desde el origen.
+
+    floor_db: los tres primeros máximos (ventanas 1 a 3) entran siempre; los siguientes sólo si superan floor_db. Es la
+    regla de Sato y Wu (2011, p. 435, paso 3) para Delta >= 20 ms, con floor_db = 10log10(phi(tau1)) - 5 dB.
     """
     taus, vals = [], []
-    for i in range(1, n_win + 1):
+    for i in range(1 if skip_first else 0, n_win + 1):
         lo = int(np.floor(i * delta * fs))
         hi = int(np.floor((i + 1) * delta * fs))
         if hi > lg.size or hi <= lo:
             break
         j = lo + int(np.argmax(lg[lo:hi]))
+        if floor_db is not None and i > 3 and not lg[j] > floor_db:
+            continue
         taus.append(j / fs)
         vals.append(lg[j])
     return np.array(taus), np.array(vals)
 
 
-def _regression(lg, fs, delta, n_win):
-    """Recta de regresión por los máximos locales, extrapolada hasta -10 dB. Devuelve (taue [s], R, pendiente, ordenada)."""
-    taus, vals = regression_points(lg, fs, delta, n_win)
+SATO_DELTAS = tuple(range(3, 11))  # Delta [ms] del paso 1 de Sato y Wu (2011) y calculatetaue.m
+FINE_DELTAS = (0.5, *range(1, 11))  # variante propia (no está en Sato): empieza en 0,5 ms para las ACF que caen muy rápido (ponderación A)
+LONG_DELTAS = ((20, 9), (30, 5), (40, 4), (50, 3))  # Delta [ms] y ventanas que usa el método iterativo cuando R < 0,85
+
+
+def paper_floor(phi, fs):
+    """Límite de Sato y Wu (2011, p. 435) para Delta >= 20 ms: la amplitud en tau1 (kato_tau1) menos 5 dB [dB]."""
+    _, p1 = kato_tau1(phi, fs)
+    return 10 * np.log10(p1) - KATO_DB if np.isfinite(p1) and p1 > 0 else None
+
+
+def sato_points(lg, fs, delta, skip_first=True, floor_db=None):
+    """Los máximos que usa tau_e para un Delta [s] dado: 9 ventanas hasta 10 ms y las de LONG_DELTAS para 20 a 50 ms.
+    floor_db (ver paper_floor) sólo se aplica con Delta >= 20 ms."""
+    n_win = dict(LONG_DELTAS).get(int(round(delta * 1000)), 9)
+    return regression_points(lg, fs, delta, n_win, skip_first, floor_db if delta >= 0.0195 else None)
+
+
+def _regression(lg, fs, delta, n_win, skip_first=True, floor_db=None):
+    """Recta de regresión por los máximos locales, extrapolada hasta -10 dB.
+    Devuelve (taue [s], R, pendiente, ordenada, punto más bajo [dB])."""
+    taus, vals = regression_points(lg, fs, delta, n_win, skip_first, floor_db)
     if len(taus) < 3:
-        return np.nan, np.nan, np.nan, np.nan
+        return np.nan, np.nan, np.nan, np.nan, np.nan
     slope, intercept = np.polyfit(taus, vals, 1)
     r = -np.corrcoef(taus, vals)[0, 1]
     taue = (-10 - intercept) / slope if slope != 0 else np.nan
-    return taue, r, slope, intercept
+    return taue, r, slope, intercept, float(np.min(vals))
 
 
 def first_below(phi, fs, level=0.1):
@@ -113,7 +141,7 @@ def peak_after_first_zero(phi, fs, search=0.05):
     return float(np.max(phi[neg[0]:])) if neg.size else np.nan
 
 
-def tau_e(phi, fs, phi1=None):
+def tau_e(phi, fs, phi1=None, skip_first=True, paper_filter=False, deltas_ms=SATO_DELTAS, reach_db=None):
     """tau_e por el método iterativo de Sato & Wu (2011), como calculatetaue.m.
 
     1. Se prueban Delta = 3..10 ms (9 máximos locales) y se elige el de mayor R.
@@ -124,6 +152,14 @@ def tau_e(phi, fs, phi1=None):
        quedó bajo 0.1 y el retardo de la caída es la definición directa de tau_e (el percentil 10 de la envolvente).
 
     phi1=None usa ese máximo, como MATLAB. Pasar un valor (por ejemplo el phi1 de tau1_phi1) cambia cuándo se hace regresión.
+    skip_first=True omite la primera ventana de cada Delta, como Sato; con False entra también el origen (ver
+    regression_points). Con False ya no es el método publicado ni el validado contra MATLAB.
+    paper_filter=True aplica la regla del paper que calculatetaue.m no tiene: con Delta >= 20 ms, después de los tres
+    primeros picos sólo entran los que superan phi(tau1) - 5 dB (Sato y Wu 2011, p. 435, paso 3; ver paper_floor).
+    deltas_ms: los Delta del paso 1 (9 ventanas cada uno). SATO_DELTAS es el método publicado; FINE_DELTAS es la variante propia.
+    reach_db: un Delta cuenta sólo si su punto más bajo llega a reach_db o más abajo (por ejemplo -5 dB, el tramo inicial de
+    Ando 1998 y Soeta 2015), así una recta de puntos muy pegados cerca de 0 dB no gana por tener R alto. Si ningún Delta lo
+    cumple, se usa el de mayor R como sin la condición. Variante propia, junto con FINE_DELTAS.
     """
     phi = np.asarray(phi, float)
     if phi1 is None:
@@ -132,63 +168,105 @@ def tau_e(phi, fs, phi1=None):
         return TauE(first_below(phi, fs), 0.0, 0.0)
     lg = 10 * np.log10(np.maximum(np.abs(phi), 1e-12))
 
-    best = TauE(np.nan, -np.inf, 0.0)
-    for ms in range(3, 11):
-        te, r, a, b = _regression(lg, fs, ms / 1000, 9)
-        if np.isfinite(r) and r > best.r:
+    floor_db = paper_floor(phi, fs) if paper_filter else None
+    best = any_best = TauE(np.nan, -np.inf, 0.0)
+
+    def consider(ms, n_win, floor):
+        nonlocal best, any_best
+        te, r, a, b, low = _regression(lg, fs, ms / 1000, n_win, skip_first, floor)
+        if not np.isfinite(r):
+            return
+        if r > any_best.r:
+            any_best = TauE(te, r, ms / 1000, a, b)
+        if r > best.r and (reach_db is None or low <= reach_db):
             best = TauE(te, r, ms / 1000, a, b)
-    for ms, n_win in ((20, 9), (30, 5), (40, 4), (50, 3)):
+
+    for ms in deltas_ms:
+        consider(ms, 9, None)
+    for ms, n_win in LONG_DELTAS:
         if best.r >= 0.85:
             break
-        te, r, a, b = _regression(lg, fs, ms / 1000, n_win)
-        if np.isfinite(r) and r > best.r:
-            best = TauE(te, r, ms / 1000, a, b)
+        consider(ms, n_win, floor_db)
+    if not np.isfinite(best.taue):
+        best = any_best
 
     if not np.isfinite(best.taue) or best.taue < 0:
         return TauE(first_below(phi, fs), 0.0, 0.0)
     return best
 
 
-def tau_e_kato(phi, fs, tau1, db_fit=-5.0, tau_max=0.05):
-    """tau_e por la "parte inicial" de la ACF, según Kato et al. (2006).
+KATO_TAU1_MAX = 0.03  # τ1 del método de Kato: pico mayor entre el primer cruce por cero y 30 ms (Sato y Wu 2011, p. 435)
+KATO_TAU_MAX = 0.1  # picos hasta 100 ms (Sato y Wu 2011, p. 435; Kato et al. 2006 usaban 50 ms)
+KATO_DB = 5.0  # picos entre φ1 y φ1 − 5 dB (Kato et al. 2006, p. 38; Sato y Wu 2011, p. 435)
 
-    Fuente: Kato, Hirawa, Kawai, Yano & Ando, J. Temporal Des. Arch. Environ. 6(1), 2006, p. 38 y
-    Apéndice C (Fig. C1). Una recta por mínimos cuadrados se ajusta a los picos mayores de
-    10log10|phi| que están en múltiplos del período fundamental, entre la amplitud del primer pico
-    mayor y esa amplitud menos 5 dB, con tau entre 0 y 50 ms; si todos los picos hasta 50 ms están
-    por encima de ese piso, se ajustan todos. tau_e es donde la recta llega a -10 dB. No está en el
-    software de Sato (Sato & Wu 2011 lo describe como "método de Kato" y lo compara con el iterativo).
 
-    Decisiones mías al implementarlo: el "primer pico mayor" es el de tau = 0 (0 dB; así se ve en la
-    Fig. C1), así que el piso es db_fit dB absolutos y el punto (0, 0 dB) entra al ajuste; el pico de
-    cada período es el máximo de phi en k*tau1 +- tau1/2. Devuelve (tau_e [s], n_puntos). Hacen falta
-    >= 2 puntos y pendiente negativa; si no, (nan, n).
-    """
+def kato_tau1(phi, fs, maxtau=KATO_TAU1_MAX):
+    """Período fundamental del método de Kato: retardo del pico máximo entre el primer cruce por cero y maxtau, sin
+    ponderar (Sato y Wu 2011, p. 435). No es el τ1 de tau1_phi1, que pondera con exp(−τ/10 ms). (τ1 [s], φ1)."""
     phi = np.asarray(phi, float)
+    neg = np.flatnonzero(phi < 0)
+    hi = min(int(maxtau * fs), phi.size - 1)
+    if neg.size == 0 or hi <= neg[0]:
+        return np.nan, np.nan
+    j = int(neg[0]) + int(np.argmax(phi[neg[0]:hi]))
+    return j / fs, phi[j]
+
+
+def kato_points(phi, fs, tau1=None, db_range=KATO_DB, tau_max=KATO_TAU_MAX):
+    """Los picos que ajusta tau_e_kato. (taus [s], valores [dB]).
+
+    Picos mayores en múltiplos del período fundamental τ1 (el máximo de φ en k·τ1 ± τ1/2), desde el primer pico mayor
+    (k = 1, amplitud φ1) mientras estén entre φ1 y φ1 − db_range dB y no pasen de tau_max. Si todos los picos hasta
+    tau_max superan ese límite, entran todos. El origen no entra. tau1=None lo calcula con kato_tau1."""
+    phi = np.asarray(phi, float)
+    if tau1 is None:
+        tau1, _ = kato_tau1(phi, fs)
     if not np.isfinite(tau1) or tau1 <= 0:
-        return np.nan, 0
+        return np.array([]), np.array([])
     per = tau1 * fs
-    taus, vals = [0.0], [0.0]
+    taus, vals = [], []
+    floor = None
     k = 1
     while True:
-        lo = int(round((k - 0.5) * per))
+        lo = max(int(round((k - 0.5) * per)), 1)
         hi = int(round((k + 0.5) * per)) + 1
-        if hi > phi.size or lo < 1:
+        if hi > phi.size:
             break
         j = lo + int(np.argmax(phi[lo:hi]))
-        if j / fs > tau_max:
+        if j / fs > tau_max or phi[j] <= 0:
             break
-        if phi[j] <= 0 or 10 * np.log10(phi[j]) < db_fit:
+        v = 10 * np.log10(phi[j])
+        if floor is None:
+            floor = v - db_range  # el límite de abajo se mide desde el primer pico mayor, no desde 0 dB
+        elif v < floor:
             break
         taus.append(j / fs)
-        vals.append(10 * np.log10(phi[j]))
+        vals.append(v)
         k += 1
+    return np.array(taus), np.array(vals)
+
+
+def tau_e_kato(phi, fs, tau1=None, db_range=KATO_DB, tau_max=KATO_TAU_MAX, return_r=False):
+    """tau_e por el método de Kato, tal como lo describen Kato et al. (2006, p. 38) y Sato y Wu (2011, p. 434-435).
+
+    Recta por mínimos cuadrados a los picos de 10log10|φ| en múltiplos del período fundamental, entre la amplitud del
+    primer pico mayor (φ1) y φ1 − 5 dB (ver kato_points); tau_e es donde la recta llega a −10 dB. τ1 hasta 30 ms y picos
+    hasta 100 ms, como Sato y Wu. Kato no dice cómo obtiene el período fundamental y usaba 50 ms.
+
+    Decisión mía: el pico de cada período es el máximo de φ en k·τ1 ± τ1/2. Hacen falta >= 2 puntos y pendiente
+    negativa; si no, nan. Devuelve (tau_e [s], n_puntos), o (tau_e, n_puntos, R) con return_r, con R = −r como en
+    Sato y Wu. Con dos puntos R vale 1 siempre (Sato y Wu lo advierten en la p. 435).
+    """
+    def out(te, n, r=np.nan):
+        return (te, n, r) if return_r else (te, n)
+
+    taus, vals = kato_points(phi, fs, tau1, db_range, tau_max)
     if len(taus) < 2:
-        return np.nan, len(taus)
+        return out(np.nan, len(taus))
     slope, intercept = np.polyfit(taus, vals, 1)
     if slope >= 0:
-        return np.nan, len(taus)
-    return (-10 - intercept) / slope, len(taus)
+        return out(np.nan, len(taus))
+    return out((-10 - intercept) / slope, len(taus), -np.corrcoef(taus, vals)[0, 1])
 
 
 def running_acf_parameters(
@@ -227,7 +305,7 @@ def running_acf_parameters(
         out["taue_ms"][i] = te.taue * 1000
         out["taue_R"][i] = te.r
         out["delta_ms"][i] = te.delta * 1000
-        ta, na = tau_e_kato(phi, fs, t1)
+        ta, na = tau_e_kato(phi, fs)
         out["taue_kato_ms"][i] = ta * 1000
         out["taue_kato_n"][i] = na
     out["time_s"] = cg.t

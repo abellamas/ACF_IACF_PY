@@ -16,6 +16,9 @@ def main():
     app.setApplicationName("ACF_IACF")
     app.setApplicationDisplayName("ACF / IACF")
     theme.apply(app)
+    from .widgets import WrappedToolTips
+    app._tooltips = WrappedToolTips(app)  # se guarda para que no lo borre el recolector
+    app.installEventFilter(app._tooltips)
     setup_pyqtgraph()
     window = MainWindow()
     window.show()

@@ -20,15 +20,15 @@ STAT_LABELS = {
     "p10": "P10", "p90": "P90", "p90_p10": "P90" + MINUS + "P10",
 }
 STAT_TIPS = {
-    "n": "Cuadros con valor válido. En el promedio L y R es la media de los dos oídos.",
+    "n": "Ventanas con valor válido. En el promedio L y R es la media de los dos oídos.",
     "mean": "Media de la serie",
     "median": "Mediana de la serie",
     "std": "Desvío estándar muestral",
     "min": "Mínimo de la serie",
     "max": "Máximo de la serie",
     "range": "Máximo menos mínimo",
-    "p10": "Percentil 10 común: el 10 % de los cuadros queda por debajo",
-    "p90": "Percentil 90 común: el 90 % de los cuadros queda por debajo",
+    "p10": "Percentil 10 común: el 10 % de las ventanas queda por debajo",
+    "p90": "Percentil 90 común: el 90 % de las ventanas queda por debajo",
     "p90_p10": "Diferencia entre los percentiles 90 y 10 (Hermida 2019)",
 }
 GROUPS = (("M", "ACF, canal único"), ("L", "ACF, oído izquierdo"), ("R", "ACF, oído derecho"), ("LR", "ACF, promedio L y R"), ("IACF", "IACF"))

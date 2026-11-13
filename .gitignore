@@ -5,3 +5,8 @@ __pycache__/
 data/*.wav
 resultados/
 sato/**/*.wav
+
+# ejecutable portable (scripts/construir_exe.bat)
+build/
+dist/
+*.spec

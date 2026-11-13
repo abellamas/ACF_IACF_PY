@@ -1,6 +1,9 @@
 """Controles chicos que se repiten en toda la interfaz."""
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QWidget
+import html
+
+from PyQt6.QtCore import QEvent, QObject, Qt, pyqtSignal
+from PyQt6.QtWidgets import (QAbstractItemView, QButtonGroup, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton, QToolTip,
+                             QWidget)
 
 from . import theme
 from .formatting import fmt_input, parse_number
@@ -118,3 +121,35 @@ class Segmented(QWidget):
 
     def button(self, key):
         return self._buttons[key]
+
+
+class WrappedToolTips(QObject):
+    """Filtro de la aplicación: los carteles largos salen con ancho fijo y crecen hacia abajo.
+
+    Toma el texto del widget, o de la celda o el encabezado bajo el cursor en las tablas, y si es texto plano largo lo
+    muestra como texto enriquecido dentro de una tabla de ancho fijo, que Qt corta en renglones.
+    """
+
+    WIDTH = 340
+    MIN_CHARS = 60
+
+    def eventFilter(self, obj, event):
+        if event.type() != QEvent.Type.ToolTip:
+            return False
+        text = ""
+        view = obj.parent() if isinstance(obj.parent(), QAbstractItemView) and obj is obj.parent().viewport() else None
+        if isinstance(view, QHeaderView):
+            section = view.logicalIndexAt(event.pos())
+            if section >= 0 and view.model() is not None:
+                text = view.model().headerData(section, view.orientation(), Qt.ItemDataRole.ToolTipRole) or ""
+        elif view is not None:
+            index = view.indexAt(event.pos())
+            text = index.data(Qt.ItemDataRole.ToolTipRole) if index.isValid() else ""
+        elif isinstance(obj, QWidget):
+            text = obj.toolTip()
+        text = str(text or "")
+        if len(text) < self.MIN_CHARS or text.lstrip().startswith("<"):
+            return False
+        body = html.escape(text).replace("\n", "<br>")
+        QToolTip.showText(event.globalPos(), f"<table width={self.WIDTH}><tr><td>{body}</td></tr></table>", obj)
+        return True

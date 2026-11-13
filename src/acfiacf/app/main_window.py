@@ -1,23 +1,27 @@
 """Ventana principal: une el panel de entrada con las pestañas de resultados."""
 import json
+
+import numpy as np
+import pyqtgraph as pg
 import time
 from dataclasses import replace
 from pathlib import Path
 
 from PyQt6.QtCore import QSettings, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QKeySequence, QShortcut
-from PyQt6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+from PyQt6.QtGui import QColor, QAction, QKeySequence, QShortcut
+from PyQt6.QtWidgets import (QHeaderView, QAbstractItemView, QTableWidgetItem, QTableWidget, QApplication, QProgressDialog, QToolButton, QToolBar, QCheckBox, QComboBox, QGridLayout, QDialog, QDockWidget, QFileDialog, QLabel, QSizePolicy, QHBoxLayout, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
                              QSplitter, QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
 
 from acfiacf.analysis import write_excel, write_series_csv, write_summary_csv, write_wide_csv
 
+from . import theme
 from .formatting import fmt_compact, fmt_number, format_subtype, format_time
 from .help_dialog import DefinitionsDialog
 from .panels import (STATE_CANCELLED, STATE_DONE, STATE_ERROR, STATE_PENDING, STATE_QUEUED, STATE_RUNNING, CalibrationPanel, ParametersPanel,
                      RecordingsPanel)
 from .plots import AcfView, IacfView, SignalView
 from .tables import CompareTab, SummaryTab
-from .widgets import Segmented, label
+from .widgets import vline, Segmented, label
 from .worker import AnalysisWorker, Job
 
 WAV_FILTER = "Audio WAV (*.wav *.WAV);;Todos los archivos (*)"
@@ -45,14 +49,25 @@ class MainWindow(QMainWindow):
 
         self._build_left()
         self._build_right()
-        self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.splitter.addWidget(self.left)
-        self.splitter.addWidget(self.right)
-        self.splitter.setStretchFactor(0, 0)
-        self.splitter.setStretchFactor(1, 1)
-        self.splitter.setChildrenCollapsible(False)
-        self.splitter.setSizes([348, 1012])
-        self.setCentralWidget(self.splitter)
+        central = QWidget()
+        c = QVBoxLayout(central)
+        c.setContentsMargins(0, 0, 0, 0)
+        c.setSpacing(0)
+        self._build_ribbon()
+        self.ribbon = QToolBar("Cinta")  # como barra de herramientas ocupa todo el ancho, encima del panel de audios
+        self.ribbon.setObjectName("ribbon")
+        self.ribbon.setMovable(False)
+        self.ribbon.setFloatable(False)
+        self.ribbon.toggleViewAction().setEnabled(False)
+        self.ribbon.addWidget(self.top_bar)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.ribbon)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        body.addWidget(self.show_dock_button)
+        body.addWidget(self.right, 1)
+        c.addLayout(body, 1)
+        self.setCentralWidget(central)
         self._build_menu()
         self._build_status()
         self._load_settings()
@@ -66,22 +81,51 @@ class MainWindow(QMainWindow):
         self.calibration = CalibrationPanel()
         self.parameters = ParametersPanel()
 
-        content = QWidget()
-        content.setObjectName("leftContent")
-        v = QVBoxLayout(content)
-        v.setContentsMargins(8, 8, 8, 8)
-        v.setSpacing(14)
-        v.addWidget(self.recordings)
-        v.addWidget(self.calibration)
-        v.addWidget(self.parameters)
-        v.addStretch(1)
-        self.left_content = content
-
-        scroll = QScrollArea()
-        scroll.setWidget(content)
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        dock_content = QWidget()
+        dv = QVBoxLayout(dock_content)
+        dv.setContentsMargins(8, 8, 8, 8)
+        dv.setSpacing(14)
+        dv.addWidget(self.recordings)
+        dv.addWidget(self.calibration)
+        dv.addStretch(1)
+        self.recordings_dock = QDockWidget("Carga de audios", self)
+        self.recordings_dock.setObjectName("recordingsDock")
+        self.recordings_dock.setWidget(dock_content)
+        self.recordings_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.recordings_dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+        title = QWidget()  # título propio: «  para ocultar, en vez de la cruz
+        th = QHBoxLayout(title)
+        th.setContentsMargins(8, 4, 4, 4)
+        th.addWidget(label("Carga de audios", "strong"))
+        th.addStretch(1)
+        hide = QToolButton()
+        hide.setText("«")
+        hide.setAutoRaise(True)
+        hide.setToolTip("Ocultar el panel")
+        hide.setStyleSheet("QToolButton { font-size: 18px; font-weight: bold; padding: 0 6px; }")
+        hide.clicked.connect(lambda: self.recordings_dock.hide())
+        th.addWidget(hide)
+        self.recordings_dock.setTitleBarWidget(title)
+        self.show_dock_button = QToolButton()  # pestañita » al costado para volver a mostrarlo
+        self.show_dock_button.setText("»")
+        self.show_dock_button.setAutoRaise(True)
+        self.show_dock_button.setToolTip("Mostrar el panel Carga de audios")
+        self.show_dock_button.setFixedWidth(22)
+        self.show_dock_button.setStyleSheet("QToolButton { font-size: 18px; font-weight: bold; border-right: 1px solid #555; }")
+        self.show_dock_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        self.show_dock_button.clicked.connect(lambda: self.recordings_dock.show())
+        self.show_dock_button.hide()
+        self.recordings_dock.visibilityChanged.connect(lambda v: self.show_dock_button.setVisible(not v and not self.isFullScreen()))
+        self.recordings_dock.setMinimumWidth(380)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.recordings_dock)
+        self.parameters_dialog = self._dialog("Parámetros avanzados", (self.parameters,), 420)
+        self.recordings_button = QPushButton("Carga de audios…")
+        self.recordings_button.setToolTip("Agregar, quitar y duplicar audios, fijar el tramo y la calibración (Ctrl+O agrega archivos)")
+        self.recordings_button.setToolTip(self.recordings_button.toolTip() + ". El botón muestra u oculta el panel.")
+        self.recordings_button.clicked.connect(lambda: self.recordings_dock.setVisible(not self.recordings_dock.isVisible()))
+        self.parameters_button = QPushButton("Avanzado…")
+        self.parameters_button.setToolTip("IACF con su propia ventana, FIR de los DPA, búsqueda de τ1, nivel de Wφ(0) y valores por defecto")
+        self.parameters_button.clicked.connect(self.parameters_dialog.show)
 
         self.analyze_button = QPushButton("Analizar")
         self.analyze_button.setObjectName("primary")
@@ -100,31 +144,22 @@ class MainWindow(QMainWindow):
         self.message_label.setWordWrap(True)
         self.message_label.setVisible(False)
 
-        action = QWidget()
-        action.setObjectName("actionBar")
-        a = QVBoxLayout(action)
-        a.setContentsMargins(8, 8, 8, 8)
-        a.setSpacing(4)
-        a.addWidget(self.message_label)
-        buttons = QHBoxLayout()
-        buttons.setSpacing(4)
-        buttons.addWidget(self.analyze_button, 1)
-        buttons.addWidget(self.cancel_button)
-        a.addLayout(buttons)
-        a.addWidget(self.progress)
-        a.addWidget(self.stage_label)
+        self.top_bar = QWidget()
+        self.top_bar.setObjectName("topBar")
+        t = QHBoxLayout(self.top_bar)
+        t.setContentsMargins(8, 6, 8, 6)
+        t.setSpacing(6)
+        self.top_layout = t  # la cinta se completa en _build_ribbon, cuando ya existe el selector de medición
+        t.addStretch(1)
+        t.addWidget(self.message_label, 1)
+        t.addWidget(self.analyze_button)
+        self._analyze_index = t.count() - 1  # Buscar 2T se agrega al lado en _build_ribbon
+        t.addWidget(self.cancel_button)
         self.progress.setVisible(False)
+        self.progress.setMaximumWidth(160)
         self.stage_label.setVisible(False)
-        action.setStyleSheet("QWidget#actionBar { border-top: 1px solid #D5D5D2; }")
-
-        self.left = QWidget()
-        self.left.setMinimumWidth(342)
-        self.left.setMaximumWidth(620)
-        left = QVBoxLayout(self.left)
-        left.setContentsMargins(0, 0, 0, 0)
-        left.setSpacing(0)
-        left.addWidget(scroll, 1)
-        left.addWidget(action)
+        self.stage_label.setWordWrap(False)
+        self.top_bar.setStyleSheet("QWidget#topBar { border-bottom: 1px solid #D5D5D2; }")
 
         self.recordings.message.connect(self._show_message)
         self.recordings.changed.connect(self._update_actions)
@@ -134,6 +169,312 @@ class MainWindow(QMainWindow):
         self.recordings.add_requested.connect(self.ask_add_files)
         self.recordings.import_requested.connect(self.ask_import_list)
         self.calibration.file_requested.connect(self.ask_calibration_file)
+
+    def _dialog(self, title, widgets, width):
+        """Ventana aparte, no modal: los paneles viven ahí y conservan su estado al cerrarla."""
+        d = QDialog(self)
+        d.setWindowTitle(title)
+        d.setMinimumWidth(width)
+        v = QVBoxLayout(d)
+        v.setSpacing(14)
+        for w in widgets:
+            v.addWidget(w)
+        v.addStretch(1)
+        close = QPushButton("Cerrar")
+        close.clicked.connect(d.close)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(close)
+        v.addLayout(row)
+        return d
+
+    def _build_ribbon(self):
+        """Cinta de arriba armada como grilla: fila 0 títulos de grupo, fila 1 rótulos de campo, fila 2 controles."""
+        p = self.parameters
+        for edit in (p.int_s, p.step_s, p.tmax_ms):
+            edit.setFixedWidth(64)
+        self.recordings_button.setMinimumHeight(28)
+        self.parameters_button.setMinimumHeight(28)
+        self.measurement.setMinimumWidth(130)
+        self.view = Segmented((("L", "L"), ("R", "R"), ("LR", "L y R"), ("IACF", "IACF"), ("LT", "Long Term")))
+        self.view.setToolTip("Canal de las tablas del resumen y oído de la pestaña ACF. Long Term: un valor por canal sobre todo el tramo.")
+        self.view.changed.connect(self._view_changed)
+        self.view.setMinimumWidth(290)
+        for b in self.view._buttons.values():
+            b.setMinimumWidth(46)
+        self.search_button = QPushButton("Buscar 2T…")
+        self.search_button.setToolTip("Prueba 2T de 0,1 a 5 s en el audio seleccionado y propone el más chico con al menos 85 % de "
+                                      "ventanas con R ≥ Rmín (criterio propio)")
+        self.search_button.clicked.connect(self.search_window)
+        self.search_button.setMinimumHeight(28)
+        self.weight_combo = QComboBox()
+        self.weight_combo.addItem("A", "A")
+        self.weight_combo.addItem("Z", "Z")
+        self.weight_combo.setToolTip("Ponderación en frecuencia antes de calcular la ACF y la IACF")
+        self.weight_combo.currentIndexChanged.connect(self._weight_chosen)
+        for box in (p.weight_a, p.weight_z):  # las casillas del panel quedan ocultas y siguen al desplegable
+            box.hide()
+            box.toggled.connect(self._sync_weight_combo)
+        for lab in p.findChildren(QLabel):
+            if lab.text() in ("ACF", "Ponderación"):
+                lab.hide()
+
+        grid_w = QWidget()
+        g = QGridLayout(grid_w)
+        g.setContentsMargins(0, 0, 0, 0)
+        g.setHorizontalSpacing(8)
+        g.setVerticalSpacing(2)
+        top = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom
+        # (título, [(rótulo, control), ...]); cada control ocupa una columna
+        groups = [("Audios", [("Lista", self.recordings_button), ("Medición", self.measurement)]),
+                  ("Ver", [("Canal", self.view)]),
+                  ("ACF", [("2T [s]", p.int_s), ("Paso [s]", p.step_s), ("τmax [ms]", p.tmax_ms)]),
+                  ("Ponderación", [("Filtro", self.weight_combo)]),
+                  ("Opciones", [("Más parámetros", self.parameters_button)])]
+        col = 0
+        for i, (title, fields) in enumerate(groups):
+            if i:
+                g.addWidget(vline(), 0, col, 3, 1)
+                g.setColumnMinimumWidth(col, 12)
+                col += 1
+            g.addWidget(label(title, "strong"), 0, col, 1, len(fields), top)
+            for sub, widget in fields:
+                if sub:
+                    g.addWidget(label(sub, "secondary"), 1, col, top)
+                g.addWidget(widget, 2, col, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                col += 1
+        grid_w.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)  # que no se aprieten las columnas
+        self.top_layout.insertWidget(self.top_layout.indexOf(self.analyze_button), self.search_button)  # al lado de Analizar
+        self.top_layout.insertWidget(0, grid_w)
+        self.top_layout.setAlignment(grid_w, Qt.AlignmentFlag.AlignVCenter)
+
+    def search_window(self):
+        """Busca el 2T en los audios seleccionados en Carga de audios (o en todos) y propone uno común."""
+        from acfiacf.analysis import Cancelled, search_window
+        config, errors, _ = self.parameters.read_config()
+        ids = self.recordings.selected_ids() or [r.id for r in self.recordings.recordings]
+        if errors or not ids:
+            self._show_message(" ".join(errors) or "Agregá un audio en Carga de audios para buscar el 2T.")
+            return
+        recs = [self.recordings.by_id(i) for i in ids]
+        dlg = QProgressDialog("Probando ventanas…", "Cancelar", 0, 1000, self)
+        dlg.setWindowTitle("Buscar 2T")
+        dlg.setMinimumDuration(0)
+        dlg.setWindowModality(Qt.WindowModality.ApplicationModal)  # mientras busca sólo se puede cancelar
+        dlg.setValue(0)
+        dlg.show()  # que se vea enseguida: el primer 2T tarda varios segundos
+        self.statusBar().showMessage(f"Buscando 2T en {len(recs)} audio(s)…")
+        QApplication.processEvents()
+        results, canceled = [], False
+        try:
+            for k, rec in enumerate(recs):
+                cfg = replace(config, start_s=rec.start_s, duration_s=rec.duration_s)
+
+                def progress(frac, text, k=k, rec=rec):
+                    dlg.setValue(int((k + frac) / len(recs) * 1000))
+                    dlg.setLabelText(f"Audio {k + 1} de {len(recs)}: {rec.name} · {text}")
+                    QApplication.processEvents()
+
+                rows, chosen = search_window(rec.path, cfg, progress=progress, cancel=dlg.wasCanceled)
+                results.append((rec.name, rows, chosen))
+                if dlg.wasCanceled():  # se lee antes de cerrar: cerrar un QProgressDialog lo marca como cancelado
+                    canceled = True
+                    break
+        except Cancelled:
+            canceled = True
+        finally:
+            dlg.reset()
+            dlg.hide()
+            self.statusBar().clearMessage()
+        if canceled:
+            return
+        self._show_window_choice(results, config)
+
+    @staticmethod
+    def _common_window(results):
+        """El 2T más chico que cumple todas las condiciones en todos los audios, o None."""
+        grids = [{r["int_s"]: r for r in rows} for _, rows, _ in results]
+        for w in sorted(set.intersection(*(set(g) for g in grids))):
+            if all(g[w]["meets"] for g in grids):
+                return w
+        return None
+
+    def _results_table(self, heads, rows_cells, bold_row=None):
+        """Tabla de sólo lectura con encabezados que entran enteros (dos renglones) y desplazamiento horizontal."""
+        table = QTableWidget(len(rows_cells), len(heads))
+        table.setHorizontalHeaderLabels(heads)
+        table.verticalHeader().setVisible(False)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setWordWrap(False)
+        for i, cells in enumerate(rows_cells):
+            for j, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if i == bold_row:
+                    f = item.font()
+                    f.setBold(True)
+                    item.setFont(f)
+                table.setItem(i, j, item)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)  # cada columna tan ancha como su título y sus valores
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+        return table
+
+    def _audio_panel(self, rows, chosen, cfg):
+        """Gráficos y tabla de un audio. Devuelve (widget, tabla)."""
+        from .plots import add_plot, new_layout
+        w = QWidget()
+        v = QVBoxLayout(w)
+        if chosen is not None:
+            v.addWidget(label(f"2T recomendado para este audio: {fmt_compact(chosen['int_s'], 1)} s  ·  {fmt_number(chosen['good_pct'], 1)} % "
+                              f"de ventanas con R ≥ Rmín en {chosen['best']}  ·  τe mediana {fmt_number(chosen['med_good'], 2)} ms "
+                              f"(IC 95 % {fmt_number(chosen['ci_low'], 2)} a {fmt_number(chosen['ci_high'], 2)} ms)", "strong"))
+        else:
+            v.addWidget(label("En este audio ningún 2T cumple todas las condiciones.", "errorText"))
+        glw = new_layout()
+        plot = add_plot(glw, 0, 0, x_label="2T [s]", y_label="τe mediana, R ≥ Rmín [ms]")
+        ok = [r for r in rows if np.isfinite(r["med_good"])]
+        xs = np.array([r["int_s"] for r in ok])
+        ys = np.array([r["med_good"] for r in ok])
+        lo = np.array([r["med_good"] - r["ci_low"] if np.isfinite(r["ci_low"]) else 0 for r in ok])
+        hi = np.array([r["ci_high"] - r["med_good"] if np.isfinite(r["ci_high"]) else 0 for r in ok])
+        plot.addItem(pg.ErrorBarItem(x=xs, y=ys, bottom=lo, top=hi, beam=0.04, pen=pg.mkPen(theme.TEXT_2, width=1)))
+        plot.plot(xs, ys, pen=pg.mkPen(theme.CURVE, width=1), symbol="o", symbolSize=6, symbolBrush=theme.CURVE, symbolPen=None)
+        box = add_plot(glw, 0, 1, x_label="2T [s]", y_label="τe por ventana, R ≥ Rmín [ms]")
+        box.setXLink(plot)
+        boxed = [r for r in ok if np.isfinite(r["p25"])]
+        if boxed:
+            bx = np.array([r["int_s"] for r in boxed])
+            q1 = np.array([r["p25"] for r in boxed])
+            q3 = np.array([r["p75"] for r in boxed])
+            med = np.array([r["med_good"] for r in boxed])
+            box.addItem(pg.ErrorBarItem(x=bx, y=med, bottom=med - np.array([r["whisk_low"] for r in boxed]),
+                                        top=np.array([r["whisk_high"] for r in boxed]) - med, beam=0.03, pen=pg.mkPen(theme.TEXT_2)))
+            fill = QColor(theme.CURVE)
+            fill.setAlpha(70)  # caja translúcida, así se ve la mediana encima
+            box.addItem(pg.BarGraphItem(x=bx, y0=q1, height=q3 - q1, width=0.07, brush=fill, pen=pg.mkPen(theme.CURVE, width=1.2)))
+            box.addItem(pg.ErrorBarItem(x=bx, y=med, height=0, width=0.07, pen=pg.mkPen("#E69F00", width=3)))  # mediana
+        if chosen is not None:
+            for pl in (plot, box):
+                pl.addItem(pg.InfiniteLine(chosen["int_s"], angle=90, pen=pg.mkPen(theme.ACCENT, width=1.5, style=Qt.PenStyle.DashLine)))
+        glw.setMinimumHeight(260)
+        v.addWidget(label("Izquierda: mediana con su intervalo de confianza del 95 % (precisión). Derecha: diagrama de caja de los τe de "
+                          "las ventanas (caja de P25 a P75, línea naranja en la mediana, bigotes hasta 1,5 rangos intercuartiles).", "secondary"))
+        v.addWidget(glw, 1)
+        names = [n for n in ("L", "R", "M") if rows and f"good_{n}" in rows[0]]
+        heads = ["2T\n[s]", "τmax\n[ms]", *(f"R ≥ Rmín\n{n} [%]" for n in names), "Canal", "Ventanas", "Ventanas\nR ≥ Rmín",
+                 "Tramos sin\nsolapar ≈", "τe mediana\nR ≥ Rmín [ms]", "IC 95 %\n[ms]", "Mitad del\nIC [%]", "Sesgo\n[%]",
+                 "Estable", "Cumple", "P25 a P75\n[ms]",
+                 "τe media\nR ≥ Rmín [ms]", "τe mediana\ntodas [ms]", "τe media\ntodas [ms]", "Cambio de la\nmediana [%]"]
+        cells = [(fmt_compact(r["int_s"], 1), fmt_number(r["tmax_ms"], 0), *(fmt_number(r[f"good_{n}"], 1) for n in names),
+                  r["best"], str(r["n"]), str(r["n_good"]), fmt_number(r["n_blocks"], 0), fmt_number(r["med_good"], 2),
+                  f"{fmt_number(r['ci_low'], 2)} a {fmt_number(r['ci_high'], 2)}", fmt_number(r["half_ci_pct"], 1),
+                  fmt_number(r["bias_pct"], 1), "sí" if r["stable"] else "no", "sí" if r["meets"] else "no",
+                  f"{fmt_number(r['p25'], 2)} a {fmt_number(r['p75'], 2)}", fmt_number(r["mean_good"], 2), fmt_number(r["med_all"], 2),
+                  fmt_number(r["mean_all"], 2), fmt_number(r["change_pct"], 1)) for r in rows]
+        table = self._results_table(heads, cells, rows.index(chosen) if chosen is not None else None)
+        if chosen is not None:
+            table.selectRow(rows.index(chosen))
+        v.addWidget(table, 1)
+        return w, table
+
+    def _show_window_choice(self, results, cfg):
+        from .plots import add_plot, new_layout
+        d = QDialog(self)
+        d.setWindowTitle("Buscar 2T" + (f" en {results[0][0]}" if len(results) == 1 else f" en {len(results)} audios"))
+        v = QVBoxLayout(d)
+        rule = label("Un 2T cumple si la mitad del IC 95 % de la mediana de τe (bootstrap de bloques) no pasa el 10 % de la mediana "
+                     f"(precisión), si la mediana con R ≥ {fmt_number(cfg.r_min, 2)} no se aleja más del 10 % de la de todas las ventanas "
+                     "(sin sesgo) y si su IC se solapa con los de los dos 2T siguientes (estable). El porcentaje de ventanas con R ≥ Rmín "
+                     "se informa, pero no es condición. "
+                     "Recomendado: el primero que cumple y cuyo siguiente también cumple, para no quedar en el borde. Con varios audios, "
+                     "el común es el más chico que cumple en todos. Criterio propio. Ponderación "
+                     f"{cfg.weightings[0]}, τmax = 2T/5 hasta 200 ms. Tramos sin solapar: cuántos 2T independientes hay entre las ventanas buenas.",
+                     "secondary")
+        rule.setWordWrap(True)
+        v.addWidget(rule)
+        tabs = QTabWidget()
+        common = self._common_window(results)
+        tables = {}
+        if len(results) > 1:
+            summary = QWidget()
+            sv = QVBoxLayout(summary)
+            if common is not None:
+                sv.addWidget(label(f"2T común recomendado: {fmt_compact(common, 1)} s", "strong"))
+            else:
+                sv.addWidget(label("Ningún 2T cumple todas las condiciones en todos los audios: mirá cada audio y elegí.", "errorText"))
+            glw = new_layout()
+            plot = add_plot(glw, 0, 0, x_label="2T [s]", y_label="τe mediana, R ≥ Rmín [ms]")
+            plot.addLegend(offset=(-10, 10))
+            palette = ("#4C72B0", "#DD8452", "#55A868", "#C44E52", "#8172B3", "#937860", "#DA8BC3", "#8C8C8C", "#CCB974", "#64B5CD")
+            for k, (name, rows, _) in enumerate(results):
+                ok = [r for r in rows if np.isfinite(r["med_good"])]
+                c = palette[k % len(palette)]
+                plot.plot([r["int_s"] for r in ok], [r["med_good"] for r in ok], pen=pg.mkPen(c, width=1.2), symbol="o", symbolSize=5,
+                          symbolBrush=c, symbolPen=None, name=name)
+            if common is not None:
+                plot.addItem(pg.InfiniteLine(common, angle=90, pen=pg.mkPen(theme.ACCENT, width=1.5, style=Qt.PenStyle.DashLine)))
+            glw.setMinimumHeight(260)
+            sv.addWidget(glw, 1)
+            heads = ["Audio", "2T propio\n[s]", "R ≥ Rmín con\nel común [%]", "τe mediana con\nel común [ms]", "IC 95 % con\nel común [ms]", "Estable con\nel común"]
+            cells = []
+            for name, rows, chosen in results:
+                r = next((x for x in rows if common is not None and x["int_s"] == common), None)
+                cells.append((name, fmt_compact(chosen["int_s"], 1) if chosen else "—",
+                              fmt_number(r["good_pct"], 1) if r else "—", fmt_number(r["med_good"], 2) if r else "—",
+                              f"{fmt_number(r['ci_low'], 2)} a {fmt_number(r['ci_high'], 2)}" if r else "—",
+                              ("sí" if r["stable"] else "no") if r else "—"))
+            sv.addWidget(self._results_table(heads, cells), 1)
+            tabs.addTab(summary, "Todos")
+        for name, rows, chosen in results:
+            panel, table = self._audio_panel(rows, chosen, cfg)
+            tables[tabs.addTab(panel, name)] = (table, rows)
+        v.addWidget(tabs, 1)
+        use = QPushButton("Usar el 2T común" if len(results) > 1 else "Usar el 2T seleccionado")
+        close = QPushButton("Cerrar")
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(use)
+        row.addWidget(close)
+        v.addLayout(row)
+
+        def tab_changed(i):
+            use.setText("Usar el 2T común" if i not in tables else "Usar el 2T seleccionado")
+
+        def apply():
+            i = tabs.currentIndex()
+            if i in tables:
+                table, rows = tables[i]
+                sel = table.selectionModel().selectedRows()
+                value = rows[sel[0].row()]["int_s"] if sel else None
+            else:
+                value = common
+            if value is not None:
+                self.parameters.int_s.setText(fmt_compact(value, 1))
+                d.accept()
+
+        tabs.currentChanged.connect(tab_changed)
+        use.clicked.connect(apply)
+        close.clicked.connect(d.reject)
+        d.resize(1450, 900)
+        d.exec()
+
+    def _weight_chosen(self, _=None):
+        w = self.weight_combo.currentData()
+        self.parameters.weight_a.setChecked(w == "A")
+        self.parameters.weight_z.setChecked(w == "Z")
+
+    def _sync_weight_combo(self, _=None):
+        """Si las casillas cambian (valores por defecto o sesión guardada), el desplegable las sigue; una sola ponderación."""
+        p = self.parameters
+        w = "Z" if p.weight_z.isChecked() and not p.weight_a.isChecked() else "A"
+        self.weight_combo.blockSignals(True)
+        self.weight_combo.setCurrentIndex(self.weight_combo.findData(w))
+        self.weight_combo.blockSignals(False)
+        if p.weight_a.isChecked() == p.weight_z.isChecked():
+            self._weight_chosen()
 
     def _build_right(self):
         self.measurement = QComboBox()
@@ -157,16 +498,11 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout(bar)
         row.setContentsMargins(8, 8, 8, 8)
         row.setSpacing(6)
-        self.measurement_label = label("Medición")
-        row.addWidget(self.measurement_label)
-        row.addWidget(self.measurement)
-        row.addSpacing(10)
+        self.measurement_label = label("Medición")  # ponytail: queda sin mostrar; el selector está en la cinta
         row.addWidget(label("Ponderación"))
         row.addWidget(self.weighting)
         row.addSpacing(10)
-        self.ear_label = label("Oído")
-        row.addWidget(self.ear_label)
-        row.addWidget(self.ear)
+        self.ear_label = label("Oído")  # ponytail: ocultos; el canal se elige en la cinta (self.view) y los sincroniza
         row.addStretch(1)
         row.addWidget(self.reset_view_button)
         row.addWidget(self.export_button)
@@ -193,8 +529,22 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.iacf_tab, "IACF")
         self.tabs.addTab(self.compare_tab, "Comparar")
         self.tabs.currentChanged.connect(self._tab_changed)
+        corner = QWidget()
+        corner_layout = QHBoxLayout(corner)
+        corner_layout.setContentsMargins(0, 0, 4, 0)
+        self.full_button = QPushButton("Pantalla completa")
+        self.full_button.setToolTip("Muestra sólo los gráficos, sin la barra de arriba (F11). Esc para volver.")
+        self.full_button.clicked.connect(self.toggle_full_screen)
+        save_button = QPushButton("Guardar gráfico")
+        save_button.setToolTip("Guarda como PNG el gráfico que se ve (Ctrl+Mayús+S)")
+        save_button.clicked.connect(self.ask_export_png)
+        corner_layout.addWidget(self.full_button)
+        corner_layout.addWidget(save_button)
+        self.tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
+        QShortcut(QKeySequence("F11"), self, self.toggle_full_screen)
+        QShortcut(QKeySequence("Esc"), self, lambda: self.isFullScreen() and self.toggle_full_screen())
 
-        self.empty_text = label("Agregá grabaciones a la lista y presioná Analizar.", "emptyText")
+        self.empty_text = label("Agregá audios en el panel Carga de audios y presioná Analizar.", "emptyText")
         empty = QWidget()
         empty.setObjectName("emptyPage")
         e = QVBoxLayout(empty)
@@ -240,7 +590,7 @@ class MainWindow(QMainWindow):
             act("Libro de E&xcel…", self.ask_export_excel, QKeySequence("Ctrl+Shift+X")),
             act("&Resumen largo…", self.ask_export_summary, QKeySequence("Ctrl+E")),
             act("Resumen &ancho para JASP…", self.ask_export_wide, QKeySequence("Ctrl+Shift+E")),
-            act("&Series cuadro a cuadro…", self.ask_export_series),
+            act("&Series ventana a ventana…", self.ask_export_series),
             act("&Gráfico visible (PNG)…", self.ask_export_png, QKeySequence("Ctrl+Shift+S")),
         ]
         export_menu = QMenu("&Exportar", self)
@@ -278,6 +628,8 @@ class MainWindow(QMainWindow):
     def _build_status(self):
         self.status_info = label("")
         self.statusBar().addPermanentWidget(self.status_info)
+        self.statusBar().addPermanentWidget(self.stage_label)  # el avance del análisis va abajo a la derecha
+        self.statusBar().addPermanentWidget(self.progress)
         self.statusBar().setSizeGripEnabled(True)
 
     # --- memoria entre sesiones ----------------------------------------------------------------
@@ -297,13 +649,7 @@ class MainWindow(QMainWindow):
         geometry = s.value("geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)
-        left_width = s.value("left_width")
-        if left_width:
-            try:
-                total = sum(self.splitter.sizes())
-                self.splitter.setSizes([int(left_width), total - int(left_width)])
-            except (TypeError, ValueError):
-                pass
+        self._sync_weight_combo()
 
     def save_settings(self):
         s = self.settings
@@ -311,7 +657,6 @@ class MainWindow(QMainWindow):
         s.setValue("calibration", json.dumps(self.calibration.state()))
         s.setValue("compare_columns", self.compare_tab.state())
         s.setValue("geometry", self.saveGeometry())
-        s.setValue("left_width", self.splitter.sizes()[0])
         s.sync()
 
     def _folder(self, key):
@@ -436,7 +781,8 @@ class MainWindow(QMainWindow):
         jobs = []
         for rec_id in ids:
             rec = self.recordings.by_id(rec_id)
-            jobs.append(Job(rec.id, rec.name, rec.path, rec.place, replace(config, start_s=rec.start_s, duration_s=rec.duration_s)))
+            jobs.append(Job(rec.id, rec.name, rec.path, rec.place, replace(config, start_s=rec.start_s, duration_s=rec.duration_s,
+                                                                          **({} if rec.int_s is None else {"int_s": rec.int_s}))))
             self.recordings.set_state(rec.id, STATE_QUEUED)
         self._last_errors = []
         self._cancelling = False
@@ -466,7 +812,8 @@ class MainWindow(QMainWindow):
         self.stage_label.setText("Cancelando… termina el paso en curso")
 
     def _set_running(self, running):
-        self.left_content.setEnabled(not running)
+        for w in (self.recordings, self.calibration, self.parameters):
+            w.setEnabled(not running)
         self.progress.setVisible(running)
         self.stage_label.setVisible(running)
         self.cancel_button.setEnabled(running)
@@ -593,7 +940,17 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentIndex(TAB_SUMMARY)
         self.tabs.setTabEnabled(TAB_IACF, not mono)
         self.tabs.setTabToolTip(TAB_IACF, "La IACF compara los dos oídos: esta medición es mono." if mono else "")
+        self.view.set_available(("L", "LT") if mono else ("L", "R", "LR", "IACF", "LT"))
+        if mono and self.view.value() not in ("L", "LT"):
+            self.view.set_value("L", emit=True)
         self._update_ear_enabled()
+
+    def _view_changed(self, view):
+        self.summary_tab.set_view(view)
+        if view in ("L", "R") and view != self.ear.value():
+            self.ear.set_value(view)
+            self._dirty.add(TAB_ACF)
+            self._refresh_tab()
 
     def _update_ear_enabled(self):
         result = self.current_result()
@@ -647,7 +1004,7 @@ class MainWindow(QMainWindow):
         has = bool(self.results)
         self.pages.setCurrentIndex(1 if has else 0)
         if not has and self.worker is None and not self._last_errors and not getattr(self, "_finish_message", None):
-            self.empty_text.setText("Agregá grabaciones a la lista y presioná Analizar.")
+            self.empty_text.setText("Agregá audios en el panel Carga de audios y presioná Analizar.")
         if not has and self.worker is not None:
             self.empty_text.setObjectName("emptyText")
             self.empty_text.style().unpolish(self.empty_text)
@@ -658,13 +1015,11 @@ class MainWindow(QMainWindow):
         running = self.worker is not None
         count = len(self.recordings.recordings)
         selected = len(self.recordings.selected_ids())
+        self.recordings_button.setText(f"Carga de audios ({count})…" if count else "Carga de audios…")
         self.analyze_button.setEnabled(not running and count > 0)
         self.analyze_action.setEnabled(not running and count > 0)
         self.cancel_action.setEnabled(running)
-        if selected and selected < count:
-            self.analyze_button.setText("Analizar la seleccionada" if selected == 1 else f"Analizar {selected} seleccionadas")
-        else:
-            self.analyze_button.setText("Analizar")
+        self.analyze_button.setText("Analizar")
         has_results = bool(self.results)
         for action in self.export_actions:
             action.setEnabled(has_results)
@@ -684,10 +1039,10 @@ class MainWindow(QMainWindow):
         parts.append(f"Tramo {fmt_number(a, 1)} a {fmt_number(b, 1)} s")
         n_acf = wr.acf[result.ears[0]]["s_s"].size
         if result.mono:
-            parts.append(f"{n_acf} cuadros · Mono, sólo ACF")
+            parts.append(f"{n_acf} ventanas · Mono, sólo ACF")
         else:
             n_iacf = wr.iacf["s_s"].size
-            parts.append(f"{n_acf} cuadros" if n_acf == n_iacf else f"{n_acf} cuadros de ACF, {n_iacf} de IACF")
+            parts.append(f"{n_acf} ventanas" if n_acf == n_iacf else f"{n_acf} ventanas de ACF, {n_iacf} de IACF")
         parts.append(f"2T {fmt_compact(c.int_s)} s, paso {fmt_compact(c.step_s)} s")
         parts.append("Calibrada" if result.calibrated else "Sin calibrar")
         self.status_info.setText(" · ".join(parts))
@@ -741,7 +1096,7 @@ class MainWindow(QMainWindow):
             self._note(f"Resumen ancho guardado en {path}.")
 
     def ask_export_series(self):
-        folder = QFileDialog.getExistingDirectory(self, "Carpeta para las series cuadro a cuadro", self._folder("export"))
+        folder = QFileDialog.getExistingDirectory(self, "Carpeta para las series ventana a ventana", self._folder("export"))
         if not folder:
             return
         self._remember_folder("export", folder + "/")
@@ -774,6 +1129,22 @@ class MainWindow(QMainWindow):
         for result in self._all_results():
             paths.extend(write_series_csv(result, folder))
         return paths
+
+    def toggle_full_screen(self):
+        """Pantalla completa sólo con las pestañas: oculta la lista de grabaciones y los parámetros."""
+        full = not self.isFullScreen()
+        self.ribbon.setVisible(not full)
+        if full:
+            self._dock_was_visible = self.recordings_dock.isVisible()
+            self.recordings_dock.hide()
+        elif getattr(self, "_dock_was_visible", True):
+            self.recordings_dock.show()
+        if full:
+            self._was_maximized = self.isMaximized()
+            self.showFullScreen()
+        else:
+            self.showMaximized() if getattr(self, "_was_maximized", False) else self.showNormal()
+        self.full_button.setText("Salir de pantalla completa" if full else "Pantalla completa")
 
     def visible_plot(self):
         """El gráfico que muestra la pestaña actual: en Resumen, la serie con su histograma."""
