@@ -286,3 +286,57 @@ def test_buscar_2T_muestra_el_resultado(window, tmp_path, monkeypatch):
     monkeypatch.setattr(window, "_show_window_choice", lambda *a: shown.append(a))
     window.search_window()
     assert len(shown) == 1
+
+
+def test_sesion_ando_guarda_y_abre_sin_recalcular(window, app, tmp_path):
+    """Guardar y abrir una sesión devuelve las grabaciones, los parámetros y los mismos resultados, sin analizar de nuevo."""
+    from acfiacf import session
+    path = _wav(tmp_path / "prueba.wav")
+    window.add_files([str(path)])
+    _params(window)
+    window.recordings.table.item(0, 1).setText("Mesitas")
+    assert _run(window) is False
+    rec = window.recordings.recordings[0]
+    original = window.results[rec.id]
+    int_s = window.parameters.int_s.text()
+
+    ando = tmp_path / "sesion.ando"
+    session.guardar(ando, window.session_state())
+
+    otra = MainWindow(settings=QSettings(str(tmp_path / "otra.ini"), QSettings.Format.IniFormat))
+    try:
+        otra.apply_session(session.abrir(ando))
+        assert otra.worker is None
+        assert [r.path for r in otra.recordings.recordings] == [str(path)]
+        assert otra.recordings.recordings[0].place == "Mesitas" and otra.recordings.recordings[0].state == STATE_DONE
+        assert otra.parameters.int_s.text() == int_s
+        copia = otra.results[rec.id]
+        assert copia.config == original.config and copia.place == "Mesitas"
+        wr, wc = original.by_weighting["A"], copia.by_weighting["A"]
+        assert np.array_equal(wr.acf["L"]["taue_ms"], wc.acf["L"]["taue_ms"], equal_nan=True)
+        assert np.array_equal(wr.nacf["L"], wc.nacf["L"], equal_nan=True)
+        assert otra.measurement.count() == 1
+        assert otra.summary_tab.table.rowCount() > 0
+    finally:
+        otra.close()
+
+
+def test_sesion_ando_rechaza_archivos_ajenos(tmp_path):
+    import pickle
+    from acfiacf import session
+    mal = tmp_path / "mal.ando"
+    mal.write_bytes(b"cualquier cosa")
+    with pytest.raises(session.SesionInvalida):
+        session.abrir(mal)
+    peligroso = tmp_path / "peligroso.ando"  # un pickle que intenta llamar a os.system
+    import gzip
+
+    class Malo:
+        def __reduce__(self):
+            return (os.system, ("echo hola",))
+    with open(peligroso, "wb") as f:
+        f.write(session.MAGIC)
+        with gzip.GzipFile(fileobj=f, mode="wb") as z:
+            pickle.dump(Malo(), z)
+    with pytest.raises(session.SesionInvalida):
+        session.abrir(peligroso)

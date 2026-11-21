@@ -4,21 +4,22 @@ import json
 import numpy as np
 import pyqtgraph as pg
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from PyQt6.QtCore import QSettings, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QAction, QKeySequence, QShortcut
-from PyQt6.QtWidgets import (QHeaderView, QAbstractItemView, QTableWidgetItem, QTableWidget, QApplication, QProgressDialog, QToolButton, QToolBar, QCheckBox, QComboBox, QGridLayout, QDialog, QDockWidget, QFileDialog, QLabel, QSizePolicy, QHBoxLayout, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+from PyQt6.QtWidgets import (QDialogButtonBox, QHeaderView, QAbstractItemView, QTableWidgetItem, QTableWidget, QApplication, QProgressDialog, QToolButton, QToolBar, QCheckBox, QComboBox, QGridLayout, QDialog, QDockWidget, QFileDialog, QLabel, QSizePolicy, QHBoxLayout, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
                              QSplitter, QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
 
-from acfiacf.analysis import write_excel, write_series_csv, write_summary_csv, write_wide_csv
+from acfiacf import session
+from acfiacf.analysis import write_excel, write_resumen, write_series_csv, write_summary_csv, write_wide_csv
 
 from . import theme
 from .formatting import fmt_compact, fmt_number, format_subtype, format_time
 from .help_dialog import DefinitionsDialog
 from .panels import (STATE_CANCELLED, STATE_DONE, STATE_ERROR, STATE_PENDING, STATE_QUEUED, STATE_RUNNING, CalibrationPanel, ParametersPanel,
-                     RecordingsPanel)
+                     Recording, RecordingsPanel)
 from .plots import AcfView, IacfView, SignalView
 from .tables import CompareTab, SummaryTab
 from .widgets import vline, Segmented, label
@@ -26,6 +27,35 @@ from .worker import AnalysisWorker, Job
 
 WAV_FILTER = "Audio WAV (*.wav *.WAV);;Todos los archivos (*)"
 TAB_SUMMARY, TAB_SIGNAL, TAB_ACF, TAB_IACF, TAB_COMPARE = range(5)
+
+
+class ChannelDialog(QDialog):
+    """Qué canales de la ACF van al resumen por medición. La IACF va siempre que la grabación sea estéreo."""
+
+    def __init__(self, parent, selected):
+        super().__init__(parent)
+        self.setWindowTitle("Exportar resumen por medición")
+        v = QVBoxLayout(self)
+        v.addWidget(QLabel("¿Qué canales de la ACF querés en el archivo?"))
+        self.boxes = {}
+        for key, text in (("L", "Oído izquierdo (L)"), ("R", "Oído derecho (R)"), ("LR", "Promedio de L y R")):
+            box = QCheckBox(text)
+            box.setChecked(key in selected)
+            box.stateChanged.connect(self._update_ok)
+            self.boxes[key] = box
+            v.addWidget(box)
+        v.addWidget(QLabel("La IACF se incluye siempre en las grabaciones estéreo.\nCon más de un canal hay una fila por medición y por canal."))
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        v.addWidget(self.buttons)
+        self._update_ok()
+
+    def _update_ok(self):
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(bool(self.channels()))
+
+    def channels(self):
+        return tuple(k for k, b in self.boxes.items() if b.isChecked())
 
 
 class MainWindow(QMainWindow):
@@ -209,10 +239,11 @@ class MainWindow(QMainWindow):
         self.search_button.setMinimumHeight(28)
         self.weight_combo = QComboBox()
         self.weight_combo.addItem("A", "A")
+        self.weight_combo.addItem("C", "C")
         self.weight_combo.addItem("Z", "Z")
         self.weight_combo.setToolTip("Ponderación en frecuencia antes de calcular la ACF y la IACF")
         self.weight_combo.currentIndexChanged.connect(self._weight_chosen)
-        for box in (p.weight_a, p.weight_z):  # las casillas del panel quedan ocultas y siguen al desplegable
+        for box in (p.weight_a, p.weight_c, p.weight_z):  # las casillas del panel quedan ocultas y siguen al desplegable
             box.hide()
             box.toggled.connect(self._sync_weight_combo)
         for lab in p.findChildren(QLabel):
@@ -464,16 +495,19 @@ class MainWindow(QMainWindow):
     def _weight_chosen(self, _=None):
         w = self.weight_combo.currentData()
         self.parameters.weight_a.setChecked(w == "A")
+        self.parameters.weight_c.setChecked(w == "C")
         self.parameters.weight_z.setChecked(w == "Z")
 
     def _sync_weight_combo(self, _=None):
         """Si las casillas cambian (valores por defecto o sesión guardada), el desplegable las sigue; una sola ponderación."""
         p = self.parameters
-        w = "Z" if p.weight_z.isChecked() and not p.weight_a.isChecked() else "A"
+        boxes = {"A": p.weight_a, "C": p.weight_c, "Z": p.weight_z}
+        checked = [k for k, b in boxes.items() if b.isChecked()]
+        w = checked[0] if len(checked) == 1 else "A"
         self.weight_combo.blockSignals(True)
         self.weight_combo.setCurrentIndex(self.weight_combo.findData(w))
         self.weight_combo.blockSignals(False)
-        if p.weight_a.isChecked() == p.weight_z.isChecked():
+        if len(checked) != 1:
             self._weight_chosen()
 
     def _build_right(self):
@@ -481,7 +515,7 @@ class MainWindow(QMainWindow):
         self.measurement.setMinimumWidth(150)
         self.measurement.setMaximumWidth(260)
         self.measurement.currentIndexChanged.connect(self._selection_changed)
-        self.weighting = Segmented((("A", "A"), ("Z", "Z")))
+        self.weighting = Segmented((("A", "A"), ("C", "C"), ("Z", "Z")))
         self.weighting.changed.connect(lambda _: self._selection_changed())
         self.ear = Segmented((("L", "L"), ("R", "R")))
         self.ear.setToolTip("Oído de la pestaña ACF")
@@ -585,8 +619,17 @@ class MainWindow(QMainWindow):
         file_menu.addAction(act("&Agregar grabaciones…", self.ask_add_files, QKeySequence("Ctrl+O")))
         file_menu.addAction(act("&Importar lista…", self.ask_import_list, QKeySequence("Ctrl+I")))
         file_menu.addSeparator()
+        self.save_session_action = act("&Guardar sesión…", self.ask_save_session, QKeySequence("Ctrl+S"),
+                                       "Guarda las grabaciones, los parámetros y todos los resultados en un archivo .ando")
+        self.open_session_action = act("A&brir sesión…", self.ask_open_session, QKeySequence("Ctrl+Shift+O"),
+                                       "Abre un archivo .ando con los resultados ya calculados, sin recalcular")
+        file_menu.addAction(self.save_session_action)
+        file_menu.addAction(self.open_session_action)
+        file_menu.addSeparator()
 
         self.export_actions = [
+            act("Resumen por &medición…", self.ask_export_resumen, QKeySequence("Ctrl+Shift+R"),
+                "Una hoja con una fila por medición y canal: media, mediana, rango y P90 - P10 de cada parámetro"),
             act("Libro de E&xcel…", self.ask_export_excel, QKeySequence("Ctrl+Shift+X")),
             act("&Resumen largo…", self.ask_export_summary, QKeySequence("Ctrl+E")),
             act("Resumen &ancho para JASP…", self.ask_export_wide, QKeySequence("Ctrl+Shift+E")),
@@ -1024,6 +1067,8 @@ class MainWindow(QMainWindow):
         for action in self.export_actions:
             action.setEnabled(has_results)
         self.export_button.setEnabled(has_results)
+        self.save_session_action.setEnabled(not running and count > 0)
+        self.open_session_action.setEnabled(not running)
 
     def _update_status(self, result):
         if result is None:
@@ -1079,6 +1124,85 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Exportar", f"No se pudo escribir el archivo: {exc}")
             return None
         return out
+
+    def ask_export_resumen(self):
+        saved = self.settings.value("resumen_canales", "L")
+        dialog = ChannelDialog(self, [k for k in str(saved).split(",") if k] or ["L"])
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        channels = dialog.channels()
+        self.settings.setValue("resumen_canales", ",".join(channels))
+        path = self._save_name("export", "Exportar resumen por medición", "resultados_acf_iacf.xlsx", "Libro de Excel (*.xlsx)")
+        if path and self._exporting(self.export_resumen, path, channels):
+            self._note(f"Resumen por medición guardado en {path}.")
+
+    def export_resumen(self, path, channels=("L",)):
+        write_resumen(self._all_results(), path, channels)
+        return path
+
+    # --- sesión .ando --------------------------------------------------------------------------
+
+    def session_state(self):
+        recordings = []
+        for rec in self.recordings.recordings:
+            d = asdict(rec)
+            if rec.id not in self.results:  # lo que estaba en cola o corriendo vuelve como pendiente
+                d["state"], d["detail"] = STATE_PENDING, ""
+            recordings.append(d)
+        return dict(version=1, parameters=self.parameters.state(), calibration=self.calibration.state(),
+                    calibrated=self.calibration.calibration, recordings=recordings, next_id=self.recordings._next_id,
+                    results=dict(self.results))
+
+    def ask_save_session(self):
+        path = self._save_name("session", "Guardar sesión", "sesion.ando", "Sesión ACF / IACF (*.ando)")
+        if not path:
+            return
+        if not path.lower().endswith(session.EXTENSION):
+            path += session.EXTENSION
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            out = self._exporting(session.guardar, path, self.session_state())
+        finally:
+            QApplication.restoreOverrideCursor()
+        if out:
+            self._note(f"Sesión guardada en {path}.")
+
+    def ask_open_session(self):
+        if self.worker is not None:
+            return
+        if self.recordings.recordings and QMessageBox.question(
+                self, "Abrir sesión", "Se reemplazan las grabaciones y los resultados actuales. ¿Seguir?") != QMessageBox.StandardButton.Yes:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Abrir sesión", self._folder("session") or self._folder("export"),
+                                              "Sesión ACF / IACF (*.ando);;Todos los archivos (*)")
+        if not path:
+            return
+        self._remember_folder("session", path)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.apply_session(session.abrir(path))
+        except (OSError, KeyError, TypeError, session.SesionInvalida) as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Abrir sesión", f"No se pudo abrir la sesión: {exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        self._note(f"Sesión abierta desde {path}.")
+
+    def apply_session(self, state):
+        if state.get("version") != 1:
+            raise session.SesionInvalida("es una sesión de otra versión de la aplicación")
+        self.parameters.restore(state["parameters"])
+        self.calibration.restore(state["calibration"])
+        self.calibration.show_calibration(state.get("calibrated"))
+        records = [Recording(**d) for d in state["recordings"]]
+        self.recordings.replace_all(records, state["next_id"])
+        ids = {r.id for r in records}
+        self.results = {i: r for i, r in state["results"].items() if i in ids}
+        self._last_errors = []
+        self._show_message("")
+        self._refresh_measurements(select=next(iter(self.results), None))
+        self._show_results_page()
+        self._update_actions()
 
     def ask_export_excel(self):
         path = self._save_name("export", "Exportar libro de Excel", "resultados_acf_iacf.xlsx", "Libro de Excel (*.xlsx)")

@@ -194,6 +194,18 @@ class RecordingsPanel(QWidget):
             (added if rec else repeated).append(name)
         return added, repeated, missing, bad
 
+    def replace_all(self, records, next_id):
+        """Reemplaza la lista por `records` (objetos Recording), por ejemplo al abrir una sesión."""
+        self.table.blockSignals(True)
+        self.table.setRowCount(0)
+        self.table.blockSignals(False)
+        self.recordings = []
+        self._next_id = next_id
+        for rec in records:
+            self.recordings.append(rec)
+            self._append_row(rec)
+        self.changed.emit()
+
     def by_id(self, rec_id):
         return next((r for r in self.recordings if r.id == rec_id), None)
 
@@ -461,6 +473,10 @@ class CalibrationPanel(QWidget):
         self.clear_button.setEnabled(True)
         self.calibration_changed.emit(calibration)
 
+    def show_calibration(self, calibration):
+        """Muestra una calibración ya medida (por ejemplo al abrir una sesión) o, con None, la deja sin calibrar."""
+        self._measured(calibration) if calibration is not None else self.clear()
+
     def _failed(self, message):
         self.calibration = None
         self._show_error(message)
@@ -533,6 +549,8 @@ class ParametersPanel(QWidget):
 
         self.weight_a = QCheckBox("A")
         self.weight_a.setChecked("A" in d.weightings)
+        self.weight_c = QCheckBox("C")
+        self.weight_c.setChecked("C" in d.weightings)
         self.weight_z = QCheckBox("Z")
         self.weight_z.setChecked("Z" in d.weightings)
         self.eq_dpa = QCheckBox("FIR de los DPA 4060")
@@ -581,6 +599,7 @@ class ParametersPanel(QWidget):
         weights = QHBoxLayout()
         weights.setSpacing(16)
         weights.addWidget(self.weight_a)
+        weights.addWidget(self.weight_c)
         weights.addWidget(self.weight_z)
         weights.addStretch(1)
 
@@ -669,6 +688,7 @@ class ParametersPanel(QWidget):
         self.tmax_ms.set_value(d.tmax_s * 1000)
         self.iacf_same.setChecked(True)
         self.weight_a.setChecked("A" in d.weightings)
+        self.weight_c.setChecked("C" in d.weightings)
         self.weight_z.setChecked("Z" in d.weightings)
         self.eq_dpa.setChecked(d.eq_dpa)
         self.r_min.set_value(d.r_min)
@@ -737,9 +757,9 @@ class ParametersPanel(QWidget):
             check(self.maxtau1_ms, False, "τ1 máx no puede superar τmax.")
         if level is not None:
             check(self.wphi_level, 0 < level < 1, "El nivel de Wφ(0) tiene que estar entre 0 y 1.")
-        weightings = tuple(w for w, box in (("A", self.weight_a), ("Z", self.weight_z)) if box.isChecked())
+        weightings = tuple(w for w, box in (("A", self.weight_a), ("C", self.weight_c), ("Z", self.weight_z)) if box.isChecked())
         if not weightings:
-            errors.append("Elegí al menos una ponderación: A o Z.")
+            errors.append("Elegí al menos una ponderación: A, C o Z.")
         if errors:
             if any(f.property("error") for f in (self.mintau1_ms, self.maxtau1_ms, self.wphi_level)):
                 self.advanced_toggle.setChecked(True)
@@ -755,7 +775,7 @@ class ParametersPanel(QWidget):
     def state(self):
         return dict(int_s=self.int_s.text(), step_s=self.step_s.text(), tmax_ms=self.tmax_ms.text(), iacf_same=self.iacf_same.isChecked(),
                     iacf_int_s=self.iacf_int_s.text(), iacf_step_s=self.iacf_step_s.text(), a=self.weight_a.isChecked(),
-                    z=self.weight_z.isChecked(), eq=self.eq_dpa.isChecked(), taue_first=self.taue_first.isChecked(), taue_paper=self.taue_paper.isChecked(), r_min=self.r_min.text(),
+                    c=self.weight_c.isChecked(), z=self.weight_z.isChecked(), eq=self.eq_dpa.isChecked(), taue_first=self.taue_first.isChecked(), taue_paper=self.taue_paper.isChecked(), r_min=self.r_min.text(),
                     mintau1=self.mintau1_ms.text(), maxtau1=self.maxtau1_ms.text(), wphi=self.wphi_level.text(), advanced=self.advanced_toggle.isChecked())
 
     def restore(self, s):
@@ -766,6 +786,7 @@ class ParametersPanel(QWidget):
                 edit.setText(str(s[key]))
         self.iacf_same.setChecked(bool(s.get("iacf_same", True)))
         self.weight_a.setChecked(bool(s.get("a", True)))
+        self.weight_c.setChecked(bool(s.get("c", False)))
         self.weight_z.setChecked(bool(s.get("z", False)))
         self.eq_dpa.setChecked(bool(s.get("eq", False)))
         self.taue_first.setChecked(bool(s.get("taue_first", False)))

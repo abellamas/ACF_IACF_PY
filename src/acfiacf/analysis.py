@@ -14,13 +14,14 @@ from dataclasses import replace, asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
+from scipy.fft import irfft, next_fast_len, rfft
 from scipy.signal import butter, hilbert, sosfiltfilt
 import soundfile as sf
 
 from .acf_factors import FINE_DELTAS, SATO_DELTAS, first_below, tau1_phi1, tau_e, tau_e_kato, wphi0
 from .correlogram import frame_nacf
 from .eq import apply_eq
-from .filters import a_weighting
+from .filters import apply_weighting
 from .iacf import frame_iacf, iacf_factors
 from .point import P_REF, adaptive_window, sensitivity_from_calibrator, summarize
 
@@ -67,7 +68,7 @@ class AnalysisConfig:
     tmax_s: float = 0.2  # retardo máximo de la ACF [s]; tau_e necesita 0,2 s
     iacf_int_s: float | None = None  # 2T de la IACF [s]; None = el de la ACF
     iacf_step_s: float | None = None  # paso de la IACF [s]; None = el de la ACF
-    weightings: tuple = ("A",)  # "A" y/o "Z"
+    weightings: tuple = ("A",)  # "A", "C" y/o "Z"
     start_s: float = 0.0  # comienzo del tramo a analizar [s]
     duration_s: float | None = None  # duración del tramo [s]; None = hasta el final
     mintau1_s: float = 0.0
@@ -189,14 +190,63 @@ def _level(energy_sum, n, unit_ref):
     return 10 * np.log10(mean_sq / unit_ref**2) if mean_sq > 0 else np.nan
 
 
-def _acf_series(y, fs, cfg, ref, progress, cancel):
-    """Series de la ACF de un canal (y ya filtrado). Devuelve (series, matriz guardada, índices, eje de retardos [ms])."""
+def _phi_from_blocks(r, cy, cq, s, n, k, remove):
+    """NACF de un cuadro a partir de la suma de bloques r (sin normalizar) y de las sumas acumuladas de y e y².
+
+    Con remove se resta la media del cuadro (n + k muestras), como frame_nacf: r' = r - mu (Sa + Sb) + n mu², con
+    Sa la suma de la ventana y Sb[j] la de la ventana desplazada j; y lo mismo para la energía.
+    """
+    e = cq[s + n : s + n + k] - cq[s : s + k]
+    if remove:
+        mu = (cy[s + n + k] - cy[s]) / (n + k)
+        sa = cy[s + n] - cy[s]
+        sb = cy[s + n : s + n + k] - cy[s : s + k]
+        r = r - mu * (sa + sb) + n * mu * mu
+        e = e - 2 * mu * sb + n * mu * mu
+    r0 = r[0]
+    if not np.isfinite(r0) or r0 <= 1e-30:
+        return np.full(k, np.nan), 0.0
+    return r / np.sqrt(r0 * e), r0
+
+
+def block_corr(y, hop, k, cancel=None):
+    """Correlación de cada bloque de `hop` muestras: b[i, j] = sum_{m en el bloque i} y[m] y[m+j], j < k.
+
+    La ACF sin normalizar de una ventana de n = B·hop muestras es la suma de B bloques consecutivos, así que con estos
+    bloques (una FFT chica por bloque) se arma la ACF de cualquier 2T múltiplo de hop sin repetir la FFT de la ventana entera.
+    """
+    nb = (y.size - k) // hop
+    nfft = next_fast_len(hop + k)
+    out = np.empty((max(nb, 0), k))
+    for b0 in range(0, nb, 64):
+        if cancel and cancel():
+            raise Cancelled
+        b1 = min(nb, b0 + 64)
+        seg = y[np.arange(b0, b1)[:, None] * hop + np.arange(hop + k)[None, :]]
+        out[b0:b1] = irfft(np.conj(rfft(seg[:, :hop], nfft, axis=1)) * rfft(seg, nfft, axis=1), nfft, axis=1)[:, :k]
+    return out
+
+
+def _acf_series(y, fs, cfg, ref, progress, cancel, blocks=None, fast=True):
+    """Series de la ACF de un canal (y ya filtrado). Devuelve (series, matriz guardada, índices, eje de retardos [ms]).
+
+    Con fast (por defecto) y 2T múltiplo del paso, la ACF de cada cuadro sale de sumar bloques de un paso (`block_corr`),
+    con el mismo resultado que frame_nacf. `blocks` permite reutilizar los bloques entre varios 2T.
+    """
     n = int(round(cfg.int_s * fs))
     k = int(round(cfg.tmax_s * fs))
     hop = int(round(cfg.step_s * fs))
     starts = _frame_starts(y.size, n + k, hop)
     if starts.size == 0:
         raise ValueError(f"el tramo dura {y.size / fs:.2f} s y hace falta al menos {cfg.int_s + cfg.tmax_s:.2f} s (2T + τmax)")
+    fast = fast and hop > 0 and n % hop == 0
+    if fast:
+        B = n // hop
+        if blocks is None or blocks.shape[0] < starts.size + B - 1 or blocks.shape[1] < k:
+            blocks = block_corr(y, hop, k, cancel)
+        cum = np.concatenate((np.zeros((1, k)), np.cumsum(blocks[: starts.size + B - 1, :k], axis=0)))
+        cy = np.concatenate(([0.0], np.cumsum(y)))
+        cq = np.concatenate(([0.0], np.cumsum(y**2)))
     keys = ("level_db", "phi0_db", "tau1_ms", "phi1", "wphi0_ms", "taue_ms", "taue_R", "delta_ms", "taue_slope", "taue_intercept",
             "taue_cross_ms", "taue_kato_ms", "taue_kato_R")
     out = {key: np.full(starts.size, np.nan) for key in keys}
@@ -208,7 +258,10 @@ def _acf_series(y, fs, cfg, ref, progress, cancel):
     for i, s in enumerate(starts):
         if cancel and cancel():
             raise Cancelled
-        phi, r0 = frame_nacf(y[s : s + n + k], fs, cfg.int_s, cfg.tmax_s, remove_mean=remove)
+        if fast:
+            phi, r0 = _phi_from_blocks(cum[i + B] - cum[i], cy, cq, s, n, k, remove)
+        else:
+            phi, r0 = frame_nacf(y[s : s + n + k], fs, cfg.int_s, cfg.tmax_s, remove_mean=remove)
         out["phi0_db"][i] = 10 * np.log10(r0) if r0 > 0 else np.nan
         out["level_db"][i] = _level(r0, n, ref)
         t1, p1 = tau1_phi1(phi, fs, cfg.mintau1_s, cfg.maxtau1_s)
@@ -353,7 +406,7 @@ def analyze_recording(path, cfg=None, calibration=None, place="", progress=None,
                     progress((w_i + base + span * frac) / steps, f"Ponderación {weighting} · {label}")
             return f
 
-        y = a_weighting(data, fs) if weighting == "A" else data.copy()
+        y = apply_weighting(data, fs, weighting)
         if cfg.demean == "global":
             y = y - y.mean(axis=0)  # una sola vez, sobre toda la señal, antes de recortar ventanas
         seg = y[i0:i1]
@@ -465,10 +518,12 @@ def search_window(path, cfg, grid=WINDOW_GRID, progress=None, cancel=None, ahead
     names = ("L", "R") if data.shape[1] == 2 else ("M",)
     segs = []
     for j in range(len(names)):
-        y = a_weighting(data[:, j], fs) if cfg.weightings[0] == "A" else data[:, j].copy()
+        y = apply_weighting(data[:, j], fs, cfg.weightings[0])
         if cfg.demean == "global":
             y = y - y.mean()
         segs.append(y[i0:i1])
+    hop = int(round(cfg.step_s * fs))
+    shared = [block_corr(seg, hop, int(round(SEARCH_TMAX_S * fs)), cancel) if hop > 0 else None for seg in segs]  # una vez para todos los 2T
     rows = []
     total = len(grid) * len(names)
     for i, w in enumerate(grid):
@@ -478,7 +533,7 @@ def search_window(path, cfg, grid=WINDOW_GRID, progress=None, cancel=None, ahead
             for j, (name, seg) in enumerate(zip(names, segs)):
                 k = i * len(names) + j
                 step = (lambda f, k=k, w=w, name=name: progress((k + f) / total, f"2T = {w:g} s · {name}")) if progress else (lambda f: None)
-                series = _acf_series(seg, fs, c, 1.0, step, cancel)[0]
+                series = _acf_series(seg, fs, c, 1.0, step, cancel, blocks=shared[j])[0]
                 R = np.asarray(series["taue_R"], float)
                 good = R >= cfg.r_min
                 te_all = np.asarray(series["taue_ms"], float)
@@ -581,6 +636,66 @@ def _wide_table(results):
                     columns.append(col)
         records.append(rec)
     return columns, records
+
+
+# Resumen por medición (formato del archivo 9_resultados_acf_iacf_izquierdo.xlsx): una hoja, una fila por medición y canal.
+RESUMEN_STATS = ("mean", "median", "range", "p90_p10")
+RESUMEN_ACF = (("LEQ", "level_db"), ("tau1", "tau1_ms"), ("phi1", "phi1"), ("wphi0", "wphi0_ms"), ("taue_sato", "taue_sato_ms"),
+               ("taue_R", "taue_reg_ms"), ("R", "taue_reg_R"), ("delta_t", "taue_reg_delta_ms"))  # taue_R, R y delta_t: sólo regresiones con R >= Rmín
+RESUMEN_IACF = (("ll_db", "ll_db"), ("iacc", "iacc"), ("tau_iacc", "tau_iacc_ms"), ("wiacc", "wiacc_ms"))
+RESUMEN_CANALES = (("L", "L e IACF"), ("R", "R e IACF"), ("LR", "Promedio L y R e IACF"))
+
+
+def write_resumen(results, path, canales=("L",)):
+    """Excel con una sola hoja, "Por medición", con el formato de la tesis.
+
+    Columnas: medicion, canal y, por cada parámetro, su media, mediana, rango y P90 - P10. Una fila por medición y por canal de
+    `canales` ("L", "R" y/o "LR", el promedio de los dos oídos). La IACF va siempre en las mediciones estéreo, repetida en
+    cada fila; en una medición mono hay una sola fila con el canal único y la IACF vacía. Con más de una ponderación
+    se agrega una fila por cada una, con la ponderación en el canal.
+    """
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    if not results:
+        raise ValueError("no hay resultados para exportar")
+    if not any(c in dict(RESUMEN_CANALES) for c in canales):
+        raise ValueError("elegí al menos un canal")
+    names = dict(RESUMEN_CANALES)
+    rows, first = [], results[0].by_weighting
+    for r in results:
+        for weighting, wr in r.by_weighting.items():
+            leq = f"L{weighting}eq"
+            suffix = f" (ponderación {weighting})" if len(r.by_weighting) > 1 else ""
+            groups = [(MONO, "Mono")] if r.mono else [(c, names[c]) for c in canales if c in names]
+            for group, label in groups:
+                row = {"medicion": r.name, "canal": label + suffix}
+                for col, key in RESUMEN_ACF:
+                    stats = wr.summary[group][key]
+                    row.update({f"{leq if col == 'LEQ' else col}_{st}": stats[st] for st in RESUMEN_STATS})
+                for col, key in RESUMEN_IACF:
+                    stats = None if r.mono else wr.summary["IACF"][key]
+                    row.update({f"{col}_{st}": None if stats is None else stats[st] for st in RESUMEN_STATS})
+                rows.append(row)
+    columns = list(rows[0].keys())
+    for row in rows:  # con varias ponderaciones el nombre del nivel cambia (LAeq, LZeq): se unen las columnas
+        for c in row:
+            if c not in columns:
+                columns.append(c)
+    book = Workbook()
+    ws = book.active
+    ws.title = "Por medición"
+    ws.append(columns)
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    for row in rows:
+        ws.append([_excel_value(row.get(c)) for c in columns])
+        for c in ws[ws.max_row][2:]:
+            c.number_format = "0.00"
+    ws.freeze_panes = "C2"
+    for i, c in enumerate(columns, start=1):
+        ws.column_dimensions[ws.cell(1, i).column_letter].width = max(11, min(22, len(c) + 2))
+    book.save(path)
 
 
 def write_wide_csv(results, path):

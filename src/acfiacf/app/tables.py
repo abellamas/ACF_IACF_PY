@@ -495,6 +495,7 @@ class CompareTab(QWidget):
         self.channel.setCurrentIndex(2)
         self.weighting = QComboBox()
         self.weighting.addItem("A", "A")
+        self.weighting.addItem("C", "C")
         self.weighting.addItem("Z", "Z")
         self.add_button = QPushButton("Agregar columna")
         self.add_button.clicked.connect(self.add_column)
@@ -648,7 +649,7 @@ class CompareTab(QWidget):
             return
         valid = []
         for c in cols if isinstance(cols, list) else []:
-            if isinstance(c, dict) and c.get("weighting") in ("A", "Z") and (c.get("param") == "leq" or c.get("param") in PARAMS):
+            if isinstance(c, dict) and c.get("weighting") in ("A", "C", "Z") and (c.get("param") == "leq" or c.get("param") in PARAMS):
                 valid.append({k: c.get(k, "") for k in ("param", "stat", "channel", "weighting")})
         if valid:
             self.columns = valid

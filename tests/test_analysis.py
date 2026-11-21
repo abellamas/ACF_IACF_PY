@@ -357,3 +357,56 @@ def test_grabacion_real_contra_matlab(tmp_path, nombre):
         k = i["iacc"].size
         assert np.max(np.abs(ml.iacc.values[:k] - i["iacc"])) < 5e-3
         assert np.mean(np.abs(ml.tau_iacc_ms.values[:k] - i["tau_iacc_ms"]) > 1e-6) < 0.07
+
+
+@pytest.mark.parametrize("demean", ["frame", "global"])
+@pytest.mark.parametrize("int_s", [0.5, 2.0])
+def test_acf_series_por_bloques_igual_a_la_fft_de_cada_ventana(demean, int_s):
+    """El camino rápido (suma de bloques de un paso) da la misma serie que frame_nacf cuadro por cuadro."""
+    from acfiacf.analysis import _acf_series
+    fs = 16000
+    rng = np.random.default_rng(3)
+    y = np.convolve(rng.standard_normal(fs * 8), np.ones(20) / 20, "same") + 0.05
+    y[fs * 3 : fs * 4] = 0  # un tramo en silencio: cuadros sin valor en los dos caminos
+    c = AnalysisConfig(int_s=int_s, tmax_s=min(0.2, int_s / 5), demean=demean)
+    lento, nl, _, _ = _acf_series(y, fs, c, 1.0, None, None, fast=False)
+    rapido, nr, _, _ = _acf_series(y, fs, c, 1.0, None, None, fast=True)
+    for key in ("level_db", "tau1_ms", "phi1", "wphi0_ms", "taue_ms", "taue_R"):
+        assert np.array_equal(np.isnan(lento[key]), np.isnan(rapido[key])), key
+        assert np.allclose(lento[key], rapido[key], atol=1e-5, equal_nan=True), key
+    assert np.allclose(nl, nr, atol=1e-5, equal_nan=True)
+
+
+def test_resumen_con_el_formato_de_la_tesis(tmp_path):
+    """Una hoja, 'Por medición', con las 50 columnas del archivo 9 y la IACF siempre en las mediciones estéreo."""
+    import openpyxl
+    from acfiacf.analysis import write_resumen
+    fs = 16000
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal((fs * 6, 2)) * 0.1
+    r = analyze_recording(_wav(tmp_path, x), _cfg())
+    out = tmp_path / "r.xlsx"
+    write_resumen([r], out, ("L", "R"))
+    wb = openpyxl.load_workbook(out)
+    assert wb.sheetnames == ["Por medición"]
+    ws = wb.active
+    head = [c.value for c in ws[1]]
+    params = ["LAeq", "tau1", "phi1", "wphi0", "taue_sato", "taue_R", "R", "delta_t", "ll_db", "iacc", "tau_iacc", "wiacc"]
+    assert head == ["medicion", "canal"] + [f"{p}_{s}" for p in params for s in ("mean", "median", "range", "p90_p10")]
+    assert [row[1].value for row in ws.iter_rows(min_row=2)] == ["L e IACF", "R e IACF"]
+    assert ws.cell(2, head.index("iacc_median") + 1).value == ws.cell(3, head.index("iacc_median") + 1).value
+
+
+def test_ponderacion_c(tmp_path):
+    """La ponderación C da 0 dB a 1 kHz y los valores de la IEC 61672-1 en graves y medios, y el análisis la acepta."""
+    from scipy.signal import sosfreqz
+    from acfiacf.filters import c_weighting_sos
+    freqs = [20, 63, 100, 1000]
+    _, h = sosfreqz(c_weighting_sos(48000), worN=freqs, fs=48000)
+    assert np.allclose(20 * np.log10(np.abs(h)), [-6.2, -0.8, -0.3, 0.0], atol=0.05)
+    t = np.arange(FS * 6) / FS
+    tono = 0.1 * np.sin(2 * np.pi * 50 * t) + 0.001 * np.random.default_rng(7).standard_normal(t.size)  # un grave de 50 Hz
+    r = analyze_recording(_wav(tmp_path, np.column_stack((tono, tono))), _cfg(weightings=("A", "C", "Z")))
+    assert list(r.by_weighting) == ["A", "C", "Z"]
+    lc, la = r.by_weighting["C"].leq_db["L"], r.by_weighting["A"].leq_db["L"]
+    assert lc - la > 20  # en 50 Hz la A atenúa unos 30 dB y la C menos de 1.5
