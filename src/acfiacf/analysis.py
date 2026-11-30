@@ -27,7 +27,7 @@ from .point import P_REF, adaptive_window, sensitivity_from_calibrator, summariz
 
 EARS = ("L", "R")
 MONO = "M"  # clave del único canal de una grabación mono
-STATS = ("n", "mean", "median", "std", "min", "max", "range", "p10", "p90", "p90_p10")
+STATS = ("n", "mean", "median", "std", "min", "max", "range", "p10", "p90", "p90_p10", "masd")
 
 # Parámetros del resumen: clave, símbolo para mostrar, unidad y descripción.
 ACF_PARAMS = (
@@ -121,10 +121,10 @@ class WeightedResult:
     weighting: str
     acf: dict  # {"L": {serie: array}, "R": {...}}; en mono, {"M": {...}}
     iacf: dict | None  # {serie: array}; None en mono, donde la IACF no existe
-    summary: dict  # {"L": {param: stats}, "R": {...}, "LR": {...}, "IACF": {...}}; en mono, {"M": {...}}
-    counts: dict  # {"L": {"frames", "regression", "good", "direct"}, "R": {...}}; en mono, {"M": {...}}
+    summary: dict  # {"L": {param: stats}, "R": {...}, "LR": promedio de L y R, "MAX": mayor de L y R, "IACF": {...}}; en mono, {"M": {...}}
+    counts: dict  # {"L": {"frames", "regression", "good", "direct"}, "R": {...}, "MAX": ventanas del oído con mayor τe}; en mono, {"M": {...}}
     taue_min: dict  # {"all_ms", "good_ms", "2T_all_s", "2T_good_s"}
-    leq_db: dict  # {"L", "R", "LR"}: nivel equivalente del tramo; en mono, {"M"}
+    leq_db: dict  # {"L", "R", "LR", "MAX"}: nivel equivalente del tramo; en mono, {"M"}
     long_term: dict  # factores con una sola ventana sobre todo el tramo
     nacf: dict  # {"L": matriz float32 (cuadros guardados, retardos), "R": ...}
     nacf_frames: np.ndarray  # índices de los cuadros guardados
@@ -428,10 +428,18 @@ def analyze_recording(path, cfg=None, calibration=None, place="", progress=None,
             for key, *_ in ACF_PARAMS:
                 summary[ear][key] = summarize(s[key])
         if not mono:
+            # MAX: en cada ventana vale la del oído con mayor τe; se cuenta con qué método salió esa ventana
+            sl, sr = acf["L"], acf["R"]
+            n = min(sl["taue_ms"].size, sr["taue_ms"].size)
+            pick_l = np.nan_to_num(sl["taue_ms"][:n], nan=-1) >= np.nan_to_num(sr["taue_ms"][:n], nan=-1)
+            r = np.where(pick_l, sl["taue_R"][:n], sr["taue_R"][:n])
+            counts["MAX"] = {"frames": int(n), "regression": int(np.sum(r > 0)),
+                             "good": int(np.sum(r >= cfg.r_min)), "direct": int(np.sum(r == 0))}
             summary["LR"], summary["IACF"] = {}, {}
             for key, *_ in ACF_PARAMS:  # promedio de los dos oídos de cada estadístico
                 summary["LR"][key] = {st: float(np.nanmean([summary["L"][key][st], summary["R"][key][st]]))
                                       if np.isfinite([summary["L"][key][st], summary["R"][key][st]]).any() else np.nan for st in STATS}
+            summary["MAX"] = {key: _mayor(summary["L"][key], summary["R"][key]) for key, *_ in ACF_PARAMS}  # el mayor de L y R en cada estadístico
             for key, *_ in IACF_PARAMS:
                 summary["IACF"][key] = summarize(iacf[key])
 
@@ -450,6 +458,7 @@ def analyze_recording(path, cfg=None, calibration=None, place="", progress=None,
         leq = {ear: _level(float(np.dot(seg[:, j], seg[:, j])), n_seg, ref) for j, ear in enumerate(ears)}
         if not mono:
             leq["LR"] = 0.5 * (leq["L"] + leq["R"])
+            leq["MAX"] = max(leq["L"], leq["R"])
 
         remove = cfg.demean == "frame"
         long_term = {ear: _long_term(seg[:, j], fs, cfg, remove) for j, ear in enumerate(ears)}
@@ -639,24 +648,66 @@ def _wide_table(results):
 
 
 # Resumen por medición (formato del archivo 9_resultados_acf_iacf_izquierdo.xlsx): una hoja, una fila por medición y canal.
-RESUMEN_STATS = ("mean", "median", "range", "p90_p10")
-RESUMEN_ACF = (("LEQ", "level_db"), ("tau1", "tau1_ms"), ("phi1", "phi1"), ("wphi0", "wphi0_ms"), ("taue_sato", "taue_sato_ms"),
-               ("taue_R", "taue_reg_ms"), ("R", "taue_reg_R"), ("delta_t", "taue_reg_delta_ms"))  # taue_R, R y delta_t: sólo regresiones con R >= Rmín
+RESUMEN_STATS = ("mean", "median", "range", "p90_p10", "masd")
+RESUMEN_BASE = (("LEQ", "level_db"), ("tau1", "tau1_ms"), ("phi1", "phi1"), ("wphi0", "wphi0_ms"))
+# métodos de τe del resumen: clave -> (texto, columnas (nombre, serie)); R usa sólo las regresiones con R >= Rmín y trae además R y Δτ
+METODOS_TAUE = {
+    "sato": ("Iterativo (todas las ventanas)", (("taue_sato", "taue_sato_ms"),)),
+    "R": ("Iterativo con R ≥ Rmín", (("taue_R", "taue_reg_ms"), ("R", "taue_reg_R"), ("delta_t", "taue_reg_delta_ms"))),
+    "directo": ("Directo (primer retardo con φ < 0,1)", (("taue_directo", "taue_cross_ms"),)),
+    "kato": ("Kato", (("taue_kato", "taue_kato_ms"),)),
+    "kato_directo": ("Kato + directo", (("taue_kato_directo", "taue_kato_full_ms"),)),
+}
+TAUE_PREDETERMINADOS = ("sato", "R")
+
+
+def resumen_acf(metodos=TAUE_PREDETERMINADOS):
+    """Columnas de la ACF del resumen: nivel, τ1, φ1, Wφ(0) y los métodos de τe elegidos, en el orden de METODOS_TAUE."""
+    return RESUMEN_BASE + tuple(c for m, (_, cols) in METODOS_TAUE.items() if m in metodos for c in cols)
 RESUMEN_IACF = (("ll_db", "ll_db"), ("iacc", "iacc"), ("tau_iacc", "tau_iacc_ms"), ("wiacc", "wiacc_ms"))
-RESUMEN_CANALES = (("L", "L e IACF"), ("R", "R e IACF"), ("LR", "Promedio L y R e IACF"))
+RESUMEN_CANALES = (("L", "L e IACF"), ("R", "R e IACF"), ("LR", "Promedio L y R e IACF"), ("MAX", "Máximo entre L y R e IACF"))
 
 
-def write_resumen(results, path, canales=("L",)):
-    """Excel con una sola hoja, "Por medición", con el formato de la tesis.
+def _mayor(a, b):
+    """Estadísticos de dos oídos reunidos tomando, en cada uno, el mayor de los dos (el que no es NaN si el otro lo es)."""
+    return {st: float(np.nanmax([a[st], b[st]])) if np.isfinite([a[st], b[st]]).any() else np.nan for st in a}
 
-    Columnas: medicion, canal y, por cada parámetro, su media, mediana, rango y P90 - P10. Una fila por medición y por canal de
-    `canales` ("L", "R" y/o "LR", el promedio de los dos oídos). La IACF va siempre en las mediciones estéreo, repetida en
-    cada fila; en una medición mono hay una sola fila con el canal único y la IACF vacía. Con más de una ponderación
-    se agrega una fila por cada una, con la ponderación en el canal.
+
+def _num(x):
+    """2 -> "2", 0.5 -> "0_5", 0.1 -> "0_1": un número para un nombre de archivo."""
+    return f"{x:g}".replace(".", "_")
+
+
+def resumen_filename(results, channels=("L",), taue=TAUE_PREDETERMINADOS):
+    """Nombre del CSV del resumen, con cómo se analizó. Ejemplo ando_2T_2s_step_100ms_taumax_200ms_pond_A_filtro_DPA_L.csv
+
+    Toma la ventana, el paso, τmax, la ponderación y el filtro DPA de las mediciones; si no son iguales en todas, escribe "varios".
     """
-    from openpyxl import Workbook
-    from openpyxl.styles import Font
+    def uno(valores, texto):
+        valores = {texto(v) for v in valores}
+        return valores.pop() if len(valores) == 1 else "varios"
 
+    cfgs = [r.config for r in results]
+    ints = uno([c.int_s for c in cfgs], lambda v: f"{_num(v)}s")
+    step = uno([c.step_s for c in cfgs], lambda v: f"{_num(round(v * 1000, 3))}ms")
+    tmax = uno([c.tmax_s for c in cfgs], lambda v: f"{_num(round(v * 1000, 3))}ms")
+    pond = uno([c.weightings for c in cfgs], lambda v: "".join(v))
+    dpa = uno([c.eq_dpa for c in cfgs], lambda v: "filtro_DPA" if v else "sin_filtro")
+    nombres = {"L": "L", "R": "R", "LR": "prom", "MAX": "max"}
+    canales = "_".join(nombres[c] for c in ("L", "R", "LR", "MAX") if c in channels)
+    nombres_taue = {"sato": "iterativo_todos", "R": "iterativo_R_Rmin"}  # los demás van con su clave
+    metodos = "_".join(nombres_taue.get(m, m) for m in METODOS_TAUE if m in taue)
+    return f"ando_2T_{ints}_step_{step}_taumax_{tmax}_pond_{pond}_{dpa}_{canales}_tauE_{metodos}.csv"
+
+
+def write_resumen(results, path, canales=("L",), taue=TAUE_PREDETERMINADOS):
+    """CSV con el formato de la tesis: una fila por medición y canal, y por cada parámetro su media, mediana, rango y P90 - P10.
+
+    Columnas: medicion, canal y los parámetros. Una fila por medición y por canal de `canales` ("L", "R", "LR" el promedio de los
+    dos oídos y/o "MAX" el mayor de L y R en cada valor). La IACF va siempre en las mediciones estéreo, repetida en cada fila;
+    en una medición mono hay una sola fila con el canal único y la IACF vacía. Con más de una ponderación se agrega una fila
+    por cada una, con la ponderación en el canal. Coma como separador y punto decimal, con BOM para que Excel lea los acentos.
+    """
     if not results:
         raise ValueError("no hay resultados para exportar")
     if not any(c in dict(RESUMEN_CANALES) for c in canales):
@@ -670,7 +721,7 @@ def write_resumen(results, path, canales=("L",)):
             groups = [(MONO, "Mono")] if r.mono else [(c, names[c]) for c in canales if c in names]
             for group, label in groups:
                 row = {"medicion": r.name, "canal": label + suffix}
-                for col, key in RESUMEN_ACF:
+                for col, key in resumen_acf(taue):
                     stats = wr.summary[group][key]
                     row.update({f"{leq if col == 'LEQ' else col}_{st}": stats[st] for st in RESUMEN_STATS})
                 for col, key in RESUMEN_IACF:
@@ -682,20 +733,11 @@ def write_resumen(results, path, canales=("L",)):
         for c in row:
             if c not in columns:
                 columns.append(c)
-    book = Workbook()
-    ws = book.active
-    ws.title = "Por medición"
-    ws.append(columns)
-    for c in ws[1]:
-        c.font = Font(bold=True)
-    for row in rows:
-        ws.append([_excel_value(row.get(c)) for c in columns])
-        for c in ws[ws.max_row][2:]:
-            c.number_format = "0.00"
-    ws.freeze_panes = "C2"
-    for i, c in enumerate(columns, start=1):
-        ws.column_dimensions[ws.cell(1, i).column_letter].width = max(11, min(22, len(c) + 2))
-    book.save(path)
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(columns)
+        for row in rows:
+            w.writerow([_fmt(row.get(c)) if row.get(c) is not None else "" for c in columns])
 
 
 def write_wide_csv(results, path):
@@ -813,7 +855,7 @@ def _data_rows(results):
         for weighting, wr in r.by_weighting.items():
             base += [(f"{weighting}_Leq_{k}", v) for k, v in wr.leq_db.items()]
             base += [(f"{weighting}_taue_min_{k}", v) for k, v in wr.taue_min.items()]
-            for ear in r.ears:
+            for ear in wr.counts:
                 base += [(f"{weighting}_{ear}_ventanas_{k}", v) for k, v in wr.counts[ear].items()]
         base += [("aviso", w) for w in r.warnings]
         rows += [(r.name, k, v) for k, v in base]

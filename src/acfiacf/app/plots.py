@@ -357,7 +357,7 @@ class SeriesHistogram(QWidget):
         stats = wr.summary[group][key]
         if group == "IACF":
             traces = [(wr.iacf["s_s"], wr.iacf[key], theme.CURVE)]
-        elif group == "LR":
+        elif group in ("LR", "MAX"):
             traces = [(wr.acf["L"]["s_s"], wr.acf["L"][key], theme.EAR_L), (wr.acf["R"]["s_s"], wr.acf["R"][key], theme.EAR_R)]
         else:
             traces = [(wr.acf[group]["s_s"], wr.acf[group][key], theme.CURVE)]
@@ -399,8 +399,8 @@ class SeriesHistogram(QWidget):
         if unit:
             numbers += f" {unit}"
         note = ""
-        if group == "LR":
-            note = (f" <span style='font-weight:400;color:{theme.TEXT_2}'>· líneas: promedio de los estadísticos de </span>"
+        if group in ("LR", "MAX"):
+            note = (f" <span style='font-weight:400;color:{theme.TEXT_2}'>· líneas: {'promedio' if group == 'LR' else 'mayor'} de los estadísticos de </span>"
                     f"<span style='color:{theme.EAR_L}'>L</span>"
                     f"<span style='font-weight:400;color:{theme.TEXT_2}'> y </span><span style='color:{theme.EAR_R}'>R</span>")
         self.title.setText(f"{param.symbol} · {where}"
@@ -594,6 +594,7 @@ class FrameExplorer(QWidget):
 
         self.series_glw = new_layout()
         self.series_plots = {}
+        self.hidden_series = set()
 
         self.limit_row = QHBoxLayout()
         self.limit_row.setSpacing(6)
@@ -650,7 +651,7 @@ class FrameExplorer(QWidget):
         self.right_layout.addWidget(self.series_caption)
         self.series_toggles = QHBoxLayout()  # botones para mostrar u ocultar cada serie; los agrega _add_series
         self.series_toggles.setSpacing(4)
-        self.series_toggles.addWidget(label("Mostrar", "secondary"))
+        self.series_toggles.addWidget(label("Gráficos (clic para ocultar o mostrar):", "secondary"))
         self.series_toggles.addStretch(1)
         self.right_layout.addLayout(self.series_toggles)
         self.right_layout.addWidget(self.series_glw, 1)
@@ -686,9 +687,23 @@ class FrameExplorer(QWidget):
         self._sound = play_segment(self, r.path, s_center - half, s_center + half)
 
     def _toggle_series(self, key, visible):
-        plot = self.series_plots[key]
-        plot.setVisible(visible)
-        plot.setMaximumHeight(16777215 if visible else 0)
+        self.hidden_series.discard(key) if visible else self.hidden_series.add(key)
+        self._relayout_series()
+
+    def _relayout_series(self):
+        """Acomoda sólo los gráficos visibles, todos del mismo alto; el último muestra el eje de tiempo."""
+        for plot in self.series_plots.values():
+            if plot in self.series_glw.ci.items:
+                self.series_glw.removeItem(plot)
+        shown = [pl for k, pl in self.series_plots.items() if k not in self.hidden_series]
+        for i, plot in enumerate(shown):
+            self.series_glw.addItem(plot, row=i, col=0)
+            bottom, last = plot.getAxis("bottom"), plot is shown[-1]
+            if last:
+                set_axis_label(bottom, FRAME_AXIS)
+            bottom.showLabel(last)
+            bottom.setStyle(showValues=last, tickLength=-5 if last else 0)
+            bottom.setHeight(None if last else ARROW_PX + 2)
 
     def _add_series(self, key, title, tooltip, last=False, log=False):
         row = len(self.series_plots)
@@ -703,7 +718,7 @@ class FrameExplorer(QWidget):
         b = QPushButton(title.split(" [")[0])
         b.setCheckable(True)
         b.setChecked(True)
-        b.setToolTip(f"Mostrar u ocultar el gráfico de {title}")
+        b.setToolTip(f"{title}: botón hundido = gráfico visible. Clic para ocultarlo o volver a mostrarlo.")
         b.toggled.connect(partial(self._toggle_series, key))
         self.series_toggles.insertWidget(self.series_toggles.count() - 1, b)
         return plot

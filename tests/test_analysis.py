@@ -377,25 +377,6 @@ def test_acf_series_por_bloques_igual_a_la_fft_de_cada_ventana(demean, int_s):
     assert np.allclose(nl, nr, atol=1e-5, equal_nan=True)
 
 
-def test_resumen_con_el_formato_de_la_tesis(tmp_path):
-    """Una hoja, 'Por medición', con las 50 columnas del archivo 9 y la IACF siempre en las mediciones estéreo."""
-    import openpyxl
-    from acfiacf.analysis import write_resumen
-    fs = 16000
-    rng = np.random.default_rng(5)
-    x = rng.standard_normal((fs * 6, 2)) * 0.1
-    r = analyze_recording(_wav(tmp_path, x), _cfg())
-    out = tmp_path / "r.xlsx"
-    write_resumen([r], out, ("L", "R"))
-    wb = openpyxl.load_workbook(out)
-    assert wb.sheetnames == ["Por medición"]
-    ws = wb.active
-    head = [c.value for c in ws[1]]
-    params = ["LAeq", "tau1", "phi1", "wphi0", "taue_sato", "taue_R", "R", "delta_t", "ll_db", "iacc", "tau_iacc", "wiacc"]
-    assert head == ["medicion", "canal"] + [f"{p}_{s}" for p in params for s in ("mean", "median", "range", "p90_p10")]
-    assert [row[1].value for row in ws.iter_rows(min_row=2)] == ["L e IACF", "R e IACF"]
-    assert ws.cell(2, head.index("iacc_median") + 1).value == ws.cell(3, head.index("iacc_median") + 1).value
-
 
 def test_ponderacion_c(tmp_path):
     """La ponderación C da 0 dB a 1 kHz y los valores de la IEC 61672-1 en graves y medios, y el análisis la acepta."""
@@ -410,3 +391,55 @@ def test_ponderacion_c(tmp_path):
     assert list(r.by_weighting) == ["A", "C", "Z"]
     lc, la = r.by_weighting["C"].leq_db["L"], r.by_weighting["A"].leq_db["L"]
     assert lc - la > 20  # en 50 Hz la A atenúa unos 30 dB y la C menos de 1.5
+
+
+def test_resumen_con_el_formato_de_la_tesis(tmp_path):
+    """CSV con las 50 columnas del archivo 9, la IACF siempre en las mediciones estéreo y el nombre con cómo se analizó."""
+    import csv
+    from acfiacf.analysis import resumen_filename, write_resumen
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal((FS * 6, 2)) * 0.1
+    r = analyze_recording(_wav(tmp_path, x), _cfg())
+    out = tmp_path / "r.csv"
+    write_resumen([r], out, ("L", "R"))
+    with open(out, encoding="utf-8-sig", newline="") as f:
+        filas = list(csv.reader(f))
+    head = filas[0]
+    params = ["LAeq", "tau1", "phi1", "wphi0", "taue_sato", "taue_R", "R", "delta_t", "ll_db", "iacc", "tau_iacc", "wiacc"]
+    assert head == ["medicion", "canal"] + [f"{p}_{s}" for p in params for s in ("mean", "median", "range", "p90_p10", "masd")]
+    assert [f[1] for f in filas[1:]] == ["L e IACF", "R e IACF"]
+    assert filas[1][head.index("iacc_median")] == filas[2][head.index("iacc_median")]
+    nombre = resumen_filename([r], ("L", "R"))
+    assert nombre == "ando_2T_0_5s_step_250ms_taumax_200ms_pond_A_sin_filtro_L_R_tauE_iterativo_todos_iterativo_R_Rmin.csv"
+    assert resumen_filename([replace(r, config=replace(r.config, int_s=2.0, step_s=0.1, eq_dpa=True))], ("L",)) ==         "ando_2T_2s_step_100ms_taumax_200ms_pond_A_filtro_DPA_L_tauE_iterativo_todos_iterativo_R_Rmin.csv"
+
+
+def test_resumen_maximo_entre_los_dos_oidos(tmp_path):
+    """Con MAX cada valor es el mayor de L y R."""
+    import csv
+    from acfiacf.analysis import write_resumen
+    x = np.random.default_rng(9).standard_normal((FS * 6, 2)) * np.array([0.1, 0.3])  # R más fuerte que L
+    r = analyze_recording(_wav(tmp_path, x), _cfg())
+    out = tmp_path / "m.csv"
+    write_resumen([r], out, ("L", "R", "MAX"))
+    with open(out, encoding="utf-8-sig", newline="") as f:
+        filas = list(csv.reader(f))
+    head = filas[0]
+    por_canal = {f[1]: f for f in filas[1:]}
+    assert list(por_canal) == ["L e IACF", "R e IACF", "Máximo entre L y R e IACF"]
+    for col in ("LAeq_median", "tau1_median", "taue_sato_p90_p10", "wphi0_range"):
+        i = head.index(col)
+        a, b, m = (float(por_canal[c][i]) for c in por_canal)
+        assert m == max(a, b)
+
+
+def test_resumen_elige_metodos_de_taue(tmp_path):
+    import csv
+    from acfiacf.analysis import resumen_filename, write_resumen
+    r = analyze_recording(_wav(tmp_path, np.random.default_rng(3).standard_normal((FS * 6, 2)) * 0.1), _cfg())
+    out = tmp_path / "t.csv"
+    write_resumen([r], out, ("L",), ("directo", "kato"))
+    head = next(csv.reader(open(out, encoding="utf-8-sig", newline="")))
+    assert "taue_directo_masd" in head and "taue_kato_median" in head
+    assert not any(c.startswith(("taue_sato", "taue_R", "R_", "delta_t")) for c in head)
+    assert resumen_filename([r], ("L",), ("kato", "directo")).endswith("_L_tauE_directo_kato.csv")

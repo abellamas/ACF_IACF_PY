@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (QDialogButtonBox, QHeaderView, QAbstractItemView, Q
                              QSplitter, QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
 
 from acfiacf import session
-from acfiacf.analysis import write_excel, write_resumen, write_series_csv, write_summary_csv, write_wide_csv
+from acfiacf.analysis import METODOS_TAUE, TAUE_PREDETERMINADOS, resumen_filename, write_excel, write_resumen, write_series_csv, write_summary_csv, write_wide_csv
 
 from . import theme
 from .formatting import fmt_compact, fmt_number, format_subtype, format_time
@@ -32,19 +32,28 @@ TAB_SUMMARY, TAB_SIGNAL, TAB_ACF, TAB_IACF, TAB_COMPARE = range(5)
 class ChannelDialog(QDialog):
     """Qué canales de la ACF van al resumen por medición. La IACF va siempre que la grabación sea estéreo."""
 
-    def __init__(self, parent, selected):
+    def __init__(self, parent, selected, taue=TAUE_PREDETERMINADOS):
         super().__init__(parent)
         self.setWindowTitle("Exportar resumen por medición")
         v = QVBoxLayout(self)
-        v.addWidget(QLabel("¿Qué canales de la ACF querés en el archivo?"))
+        v.addWidget(QLabel("¿Qué canales de la ACF querés en el archivo? Con L y R tildados salen los dos oídos."))
         self.boxes = {}
-        for key, text in (("L", "Oído izquierdo (L)"), ("R", "Oído derecho (R)"), ("LR", "Promedio de L y R")):
+        for key, text in (("L", "Oído izquierdo (L)"), ("R", "Oído derecho (R)"), ("LR", "Promedio de L y R"),
+                          ("MAX", "Máximo entre L y R, en cada valor")):
             box = QCheckBox(text)
             box.setChecked(key in selected)
             box.stateChanged.connect(self._update_ok)
             self.boxes[key] = box
             v.addWidget(box)
         v.addWidget(QLabel("La IACF se incluye siempre en las grabaciones estéreo.\nCon más de un canal hay una fila por medición y por canal."))
+        v.addWidget(QLabel("¿Qué métodos de τe querés? Cada uno agrega sus columnas."))
+        self.taue_boxes = {}
+        for key, (text, _) in METODOS_TAUE.items():
+            box = QCheckBox(text)
+            box.setChecked(key in taue)
+            box.stateChanged.connect(self._update_ok)
+            self.taue_boxes[key] = box
+            v.addWidget(box)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
@@ -52,10 +61,13 @@ class ChannelDialog(QDialog):
         self._update_ok()
 
     def _update_ok(self):
-        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(bool(self.channels()))
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(bool(self.channels()) and bool(self.taue()))
 
     def channels(self):
         return tuple(k for k, b in self.boxes.items() if b.isChecked())
+
+    def taue(self):
+        return tuple(k for k, b in self.taue_boxes.items() if b.isChecked())
 
 
 class MainWindow(QMainWindow):
@@ -225,8 +237,8 @@ class MainWindow(QMainWindow):
             edit.setFixedWidth(64)
         self.recordings_button.setMinimumHeight(28)
         self.parameters_button.setMinimumHeight(28)
-        self.measurement.setMinimumWidth(130)
-        self.view = Segmented((("L", "L"), ("R", "R"), ("LR", "L y R"), ("IACF", "IACF"), ("LT", "Long Term")))
+        self.measurement.setMinimumWidth(260)
+        self.view = Segmented((("L", "L"), ("R", "R"), ("LR", "L y R"), ("MAX", "Máx L y R"), ("IACF", "IACF"), ("LT", "Long Term")))
         self.view.setToolTip("Canal de las tablas del resumen y oído de la pestaña ACF. Long Term: un valor por canal sobre todo el tramo.")
         self.view.changed.connect(self._view_changed)
         self.view.setMinimumWidth(290)
@@ -257,7 +269,7 @@ class MainWindow(QMainWindow):
         g.setVerticalSpacing(2)
         top = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom
         # (título, [(rótulo, control), ...]); cada control ocupa una columna
-        groups = [("Audios", [("Lista", self.recordings_button), ("Medición", self.measurement)]),
+        groups = [("Audios", [("Medición", self.measurement)]),  # el panel Carga de audios se muestra y oculta con las pestañas « y »
                   ("Ver", [("Canal", self.view)]),
                   ("ACF", [("2T [s]", p.int_s), ("Paso [s]", p.step_s), ("τmax [ms]", p.tmax_ms)]),
                   ("Ponderación", [("Filtro", self.weight_combo)]),
@@ -492,14 +504,24 @@ class MainWindow(QMainWindow):
         d.resize(1450, 900)
         d.exec()
 
+    _weight_busy = False  # mientras el desplegable cambia las casillas, ellas no lo vuelven a cambiar a él
+
     def _weight_chosen(self, _=None):
-        w = self.weight_combo.currentData()
-        self.parameters.weight_a.setChecked(w == "A")
-        self.parameters.weight_c.setChecked(w == "C")
-        self.parameters.weight_z.setChecked(w == "Z")
+        if self._weight_busy:
+            return
+        self._weight_busy = True
+        try:
+            w = self.weight_combo.currentData()
+            self.parameters.weight_a.setChecked(w == "A")
+            self.parameters.weight_c.setChecked(w == "C")
+            self.parameters.weight_z.setChecked(w == "Z")
+        finally:
+            self._weight_busy = False
 
     def _sync_weight_combo(self, _=None):
         """Si las casillas cambian (valores por defecto o sesión guardada), el desplegable las sigue; una sola ponderación."""
+        if self._weight_busy:
+            return
         p = self.parameters
         boxes = {"A": p.weight_a, "C": p.weight_c, "Z": p.weight_z}
         checked = [k for k, b in boxes.items() if b.isChecked()]
@@ -512,8 +534,8 @@ class MainWindow(QMainWindow):
 
     def _build_right(self):
         self.measurement = QComboBox()
-        self.measurement.setMinimumWidth(150)
-        self.measurement.setMaximumWidth(260)
+        self.measurement.setMinimumWidth(260)
+        self.measurement.setMaximumWidth(520)
         self.measurement.currentIndexChanged.connect(self._selection_changed)
         self.weighting = Segmented((("A", "A"), ("C", "C"), ("Z", "Z")))
         self.weighting.changed.connect(lambda _: self._selection_changed())
@@ -629,8 +651,8 @@ class MainWindow(QMainWindow):
 
         self.export_actions = [
             act("Resumen por &medición…", self.ask_export_resumen, QKeySequence("Ctrl+Shift+R"),
-                "Una hoja con una fila por medición y canal: media, mediana, rango y P90 - P10 de cada parámetro"),
-            act("Libro de E&xcel…", self.ask_export_excel, QKeySequence("Ctrl+Shift+X")),
+                "CSV con una fila por medición y canal: media, mediana, rango y P90 - P10 de cada parámetro. El nombre dice cómo se analizó"),
+            act("Libro de E&xcel completo (todos los estadísticos y series)…", self.ask_export_excel, QKeySequence("Ctrl+Shift+X")),
             act("&Resumen largo…", self.ask_export_summary, QKeySequence("Ctrl+E")),
             act("Resumen &ancho para JASP…", self.ask_export_wide, QKeySequence("Ctrl+Shift+E")),
             act("&Series ventana a ventana…", self.ask_export_series),
@@ -644,8 +666,11 @@ class MainWindow(QMainWindow):
         file_menu.addAction(act("&Salir", self.close, QKeySequence("Ctrl+Q")))
 
         button_menu = QMenu(self)
-        for action in self.export_actions:
-            button_menu.addAction(action)
+        button_menu.addAction(self.export_actions[0])  # el resumen por medición; el resto, en otro submenú
+        button_menu.addSeparator()
+        others = button_menu.addMenu("Otros formatos")
+        for action in self.export_actions[1:]:
+            others.addAction(action)
         self.export_button.setMenu(button_menu)
 
         analysis_menu = bar.addMenu("A&nálisis")
@@ -983,7 +1008,7 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentIndex(TAB_SUMMARY)
         self.tabs.setTabEnabled(TAB_IACF, not mono)
         self.tabs.setTabToolTip(TAB_IACF, "La IACF compara los dos oídos: esta medición es mono." if mono else "")
-        self.view.set_available(("L", "LT") if mono else ("L", "R", "LR", "IACF", "LT"))
+        self.view.set_available(("L", "LT") if mono else ("L", "R", "LR", "MAX", "IACF", "LT"))
         if mono and self.view.value() not in ("L", "LT"):
             self.view.set_value("L", emit=True)
         self._update_ear_enabled()
@@ -1127,17 +1152,19 @@ class MainWindow(QMainWindow):
 
     def ask_export_resumen(self):
         saved = self.settings.value("resumen_canales", "L")
-        dialog = ChannelDialog(self, [k for k in str(saved).split(",") if k] or ["L"])
+        saved_taue = [k for k in str(self.settings.value("resumen_taue", ",".join(TAUE_PREDETERMINADOS))).split(",") if k in METODOS_TAUE]
+        dialog = ChannelDialog(self, [k for k in str(saved).split(",") if k] or ["L"], saved_taue or TAUE_PREDETERMINADOS)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        channels = dialog.channels()
+        channels, taue = dialog.channels(), dialog.taue()
         self.settings.setValue("resumen_canales", ",".join(channels))
-        path = self._save_name("export", "Exportar resumen por medición", "resultados_acf_iacf.xlsx", "Libro de Excel (*.xlsx)")
-        if path and self._exporting(self.export_resumen, path, channels):
+        self.settings.setValue("resumen_taue", ",".join(taue))
+        path = self._save_name("export", "Exportar resumen por medición", resumen_filename(self._all_results(), channels, taue), "CSV (*.csv)")
+        if path and self._exporting(self.export_resumen, path, channels, taue):
             self._note(f"Resumen por medición guardado en {path}.")
 
-    def export_resumen(self, path, channels=("L",)):
-        write_resumen(self._all_results(), path, channels)
+    def export_resumen(self, path, channels=("L",), taue=TAUE_PREDETERMINADOS):
+        write_resumen(self._all_results(), path, channels, taue)
         return path
 
     # --- sesión .ando --------------------------------------------------------------------------

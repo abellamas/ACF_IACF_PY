@@ -72,8 +72,20 @@ def spl_db(x_pa):
 
 # --- resumen ----------------------------------------------------------------------------------
 
+def masd(values, min_pairs=10):
+    """Diferencia sucesiva media absoluta: promedio de |x_i - x_(i-1)| sobre los pares de ventanas consecutivas con valor en las dos.
+
+    Mide qué tan rápido cambia un factor de una ventana a la siguiente (rango y P90 - P10 no miran el orden). Un hueco (NaN) no
+    se saltea: los dos pares que lo tocan no cuentan. Con menos de `min_pairs` pares válidos devuelve NaN.
+    """
+    v = np.asarray(values, float)
+    d = np.abs(np.diff(v))
+    d = d[np.isfinite(d)]
+    return float(d.mean()) if d.size >= max(min_pairs, 1) else np.nan
+
+
 def summarize(values):
-    """Resumen de una serie: n, media, mediana, desvío, mínimo, máximo, rango, percentiles 10 y 90 y P90 - P10. Ignora los NaN.
+    """Resumen de una serie: n, media, mediana, desvío, mínimo, máximo, rango, percentiles 10 y 90, P90 - P10 y MASD. Ignora los NaN.
 
     Son los descriptores de Hermida (2019) más el desvío estándar muestral. P10 y P90 son percentiles comunes (P90 > P10),
     no niveles excedidos como L10 y L90.
@@ -82,11 +94,11 @@ def summarize(values):
     v = v[np.isfinite(v)]
     if v.size == 0:
         return dict(n=0, mean=np.nan, median=np.nan, std=np.nan, min=np.nan, max=np.nan, range=np.nan,
-                    p10=np.nan, p90=np.nan, p90_p10=np.nan)
+                    p10=np.nan, p90=np.nan, p90_p10=np.nan, masd=np.nan)
     p10, p90 = np.percentile(v, [10, 90])
     return dict(n=int(v.size), mean=float(v.mean()), median=float(np.median(v)),
                 std=float(v.std(ddof=1)) if v.size > 1 else 0.0, min=float(v.min()), max=float(v.max()),
-                range=float(v.max() - v.min()), p10=float(p10), p90=float(p90), p90_p10=float(p90 - p10))
+                range=float(v.max() - v.min()), p10=float(p10), p90=float(p90), p90_p10=float(p90 - p10), masd=masd(values))
 
 
 def summarize_series(series, t=None, t_max=None):

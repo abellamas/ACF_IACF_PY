@@ -17,7 +17,7 @@ LOG_PARAMS = ("taue_ms", "taue_sato_ms", "taue_reg_ms", "taue_cross_ms", "taue_k
 
 STAT_LABELS = {
     "n": "n", "mean": "Media", "median": "Mediana", "std": "Desvío", "min": "Mín", "max": "Máx", "range": "Rango",
-    "p10": "P10", "p90": "P90", "p90_p10": "P90" + MINUS + "P10",
+    "p10": "P10", "p90": "P90", "p90_p10": "P90" + MINUS + "P10", "masd": "MASD",
 }
 STAT_TIPS = {
     "n": "Ventanas con valor válido. En el promedio L y R es la media de los dos oídos.",
@@ -30,10 +30,11 @@ STAT_TIPS = {
     "p10": "Percentil 10 común: el 10 % de las ventanas queda por debajo",
     "p90": "Percentil 90 común: el 90 % de las ventanas queda por debajo",
     "p90_p10": "Diferencia entre los percentiles 90 y 10 (Hermida 2019)",
+    "masd": "Diferencia sucesiva media absoluta: cuánto cambia en promedio el valor de una ventana a la siguiente. Usa sólo pares consecutivos con valor; vacía con menos de 10 pares",
 }
-GROUPS = (("M", "ACF, canal único"), ("L", "ACF, oído izquierdo"), ("R", "ACF, oído derecho"), ("LR", "ACF, promedio L y R"), ("IACF", "IACF"))
+GROUPS = (("M", "ACF, canal único"), ("L", "ACF, oído izquierdo"), ("R", "ACF, oído derecho"), ("LR", "ACF, promedio L y R"), ("MAX", "ACF, máximo entre L y R"), ("IACF", "IACF"))
 GROUP_LABELS = dict(GROUPS)
-GROUP_SHORT = {"M": "Mono", "L": "L", "R": "R", "LR": "L y R", "IACF": "IACF"}
+GROUP_SHORT = {"M": "Mono", "L": "L", "R": "R", "LR": "L y R", "MAX": "Máx L y R", "IACF": "IACF"}
 
 
 @dataclass(frozen=True)

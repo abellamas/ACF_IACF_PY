@@ -43,9 +43,9 @@ class KeyData(QWidget):
         levels, self.level_title = self._block("LAeq [dB]", ("L", "R", "Binaural"), ("",), "leq",
                                                row_tips={"Binaural": "Media geométrica de las energías de los dos oídos (Soeta, ec. 3.4)"},
                                                corner=True)
-        counts, self.count_title = self._block("Ventanas de τe", ("L", "R"), ("Total", "Regresión", "R ≥ Rmín", "Directos"), "counts",
-                                               col_tips={"Total": "Ventanas de ACF analizadas",
-                                                         "Regresión": "Ventanas en que τe salió de la recta de regresión",
+        counts, self.count_title = self._block("Ventanas de τe", ("L", "R", "Máx L y R"), ("Regresión", "R ≥ Rmín", "Directos"), "counts",
+                                               row_tips={"Máx L y R": "En cada ventana vale la del oído con mayor τe; se cuenta con el método de ese oído"},
+                                               col_tips={"Regresión": "Ventanas en que τe salió de la recta de regresión",
                                                          "R ≥ Rmín": "Regresiones con R mayor o igual a Rmín",
                                                          "Directos": "Ventanas sin regresión: τe es el primer retardo con φ < 0,1"})
         minima, self.min_title = self._block("(τe)min", ("Todos", "R ≥ Rmín"), ("(τe)min [ms]", "(2T)r"), "taue_min",
@@ -119,6 +119,7 @@ class KeyData(QWidget):
         for prefix in ("leq", "counts"):
             self.row_labels[(prefix, "L")].setText("Mono" if mono else "L")
             self._show_row(prefix, "R", not mono)
+        self._show_row("counts", "Máx L y R", not mono)
         self._show_row("leq", "Binaural", not mono)
         for widget in self.extras:
             widget.setVisible(not mono)
@@ -130,11 +131,11 @@ class KeyData(QWidget):
         self.level_title.setText(f"{leq_name(wr.weighting)} [{result.level_unit}]")
         for row, channel in rows + (() if result.mono else (("Binaural", "LR"),)):
             self._set(("leq", row, ""), fmt_number(wr.leq_db[channel], 1))
-        for row, ear in rows:
+        for row, ear in rows + (() if result.mono else (("Máx L y R", "MAX"),)):
             c = wr.counts[ear]
-            for col, key in (("Total", "frames"), ("Regresión", "regression"), ("R ≥ Rmín", "good"), ("Directos", "direct")):
+            for col, key in (("Regresión", "regression"), ("R ≥ Rmín", "good"), ("Directos", "direct")):
                 self._set(("counts", row, col), str(c[key]))
-        self.count_title.setText("Ventanas de τe")
+        self.count_title.setText(f"Ventanas de τe · {wr.counts[rows[0][1]]['frames']} en total")
         r_text = f"R ≥ {fmt_number(result.config.r_min, 2)}"
         self.count_title.setToolTip(f"Rmín = {fmt_number(result.config.r_min, 2)}")
         tm = wr.taue_min
@@ -251,7 +252,7 @@ class SummaryTable(QTableWidget):
             self.item(row, 1).setText(unit_of(key, result))
             for col, stat in enumerate(SHOWN_STATS, start=2):
                 item = self.item(row, col)
-                value = stats[stat]
+                value = stats.get(stat, math.nan)  # las sesiones guardadas antes de la MASD no la traen
                 item.setText(fmt_stat(key, stat, value))
                 item.setData(RAW, value)
             if self.has_r:
@@ -490,7 +491,7 @@ class CompareTab(QWidget):
             self.stat.setItemData(self.stat.count() - 1, STAT_TIPS[stat], Qt.ItemDataRole.ToolTipRole)
         self.stat.setCurrentIndex(STATS.index("median"))
         self.channel = QComboBox()
-        for key, text in (("L", "L"), ("R", "R"), ("LR", "L y R")):
+        for key, text in (("L", "L"), ("R", "R"), ("LR", "L y R"), ("MAX", "Máx L y R")):
             self.channel.addItem(text, key)
         self.channel.setCurrentIndex(2)
         self.weighting = QComboBox()
@@ -568,13 +569,13 @@ class CompareTab(QWidget):
         if wr is None:
             return float("nan")
         channel = col["channel"]
-        if result.mono and channel in ("L", "R", "LR"):  # en las columnas de ACF, una medición mono muestra su único canal
+        if result.mono and channel in ("L", "R", "LR", "MAX"):  # en las columnas de ACF, una medición mono muestra su único canal
             channel = "M"
         if col["param"] == "leq":
             return wr.leq_db.get(channel, float("nan"))
         if channel not in wr.summary:  # la IACF de una medición mono
             return float("nan")
-        return wr.summary[channel][col["param"]][col["stat"]]
+        return wr.summary[channel][col["param"]].get(col["stat"], float("nan"))
 
     def _header(self, col, result):
         w = col["weighting"]

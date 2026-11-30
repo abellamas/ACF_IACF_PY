@@ -126,3 +126,15 @@ def test_anchos_a_varios_niveles_son_decrecientes_y_el_05_coincide_con_wphi0():
     w = wphi0_levels(phi, FS)
     assert np.all(np.diff(w) <= 1e-12)
     assert w[4] == pytest.approx(wphi0(phi, FS, 0.5) * 1000)
+
+
+def test_masd():
+    from acfiacf.point import masd
+    assert masd([1, 1, 1, 5, 5, 5], min_pairs=1) == pytest.approx(0.8)
+    assert masd([1, 5, 1, 5, 1, 5], min_pairs=1) == 4
+    assert masd([3.0] * 20) == 0
+    assert np.isnan(masd([1, 5, 1, 5, 1, 5]))  # menos de 10 pares
+    # el hueco no se saltea: pares (1,2), (2,nan) x, (nan,9) x, (9,10) -> |1| y |1|
+    assert masd([1, 2, np.nan, 9, 10], min_pairs=1) == 1
+    s = summarize(np.arange(30.0))
+    assert s["masd"] == 1.0

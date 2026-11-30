@@ -340,3 +340,16 @@ def test_sesion_ando_rechaza_archivos_ajenos(tmp_path):
             pickle.dump(Malo(), z)
     with pytest.raises(session.SesionInvalida):
         session.abrir(peligroso)
+
+
+@pytest.mark.parametrize("letra", ["A", "C", "Z"])
+def test_el_desplegable_de_ponderacion_analiza_con_la_elegida(window, tmp_path, letra):
+    """Elegir A, C o Z en el desplegable cambia la ponderación del análisis y el nombre del nivel (LAeq, LCeq, LZeq)."""
+    window.add_files([str(_wav(tmp_path / "prueba.wav"))])
+    _params(window)
+    window.weight_combo.setCurrentIndex(window.weight_combo.findData(letra))
+    assert window.weight_combo.currentData() == letra
+    assert window.parameters.read_config()[0].weightings == (letra,)
+    assert _run(window) is False
+    assert list(window.results[window.recordings.recordings[0].id].by_weighting) == [letra]
+    assert window.summary_tab.key_data.level_title.text().startswith(f"L{letra}eq")
