@@ -1,0 +1,19 @@
+# Entorno de Python
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+
+# Pesados: audios y sesiones de la app (se regeneran con ACF_IACF_PY)
+audios/
+*.wav
+*.ando
+
+# Encuesta con nombres de los participantes (datos personales)
+data/encuesta_validada_los_andes.xlsx
+data/otra_materia prima/encuesta/
+data/otra_materia prima/encuesta_parque_los_andes_con_validacion.xlsx
+
+# Windows / Drive / Office
+desktop.ini
+Thumbs.db
+~$*

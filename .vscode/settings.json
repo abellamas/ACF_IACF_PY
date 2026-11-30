@@ -1,0 +1,10 @@
+{
+  // No recorrer el .venv (25 mil archivos) ni los audios al buscar, vigilar o indexar
+  "files.watcherExclude": { "**/.venv/**": true, "**/audios/**": true },
+  "search.exclude": { "**/.venv": true, "**/audios": true },
+  "python.analysis.exclude": ["**/.venv", "**/audios"],
+  // Usar el entorno de esta carpeta sin preguntar
+  // La extensión nueva de entornos busca conda/poetry/pyenv al abrir y se cuelga; con esto usa el método clásico
+  "python.useEnvironmentsExtension": false,
+  "python.defaultInterpreterPath": "C:/Users/abell/Documents/UNTREF/2026 2C/Paisaje Sonoro/analisis/.venv/Scripts/python.exe"
+}

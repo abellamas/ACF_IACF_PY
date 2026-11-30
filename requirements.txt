@@ -1,0 +1,12 @@
+# Entorno de análisis (Python 3.13). Instalar con:  .venv\Scripts\python -m pip install -r requirements.txt
+numpy
+pandas
+scipy
+matplotlib
+openpyxl     # leer/escribir Excel
+pingouin     # Spearman parcial, Friedman, W de Kendall, Wilcoxon con Holm
+soundfile    # leer los .wav
+ipykernel    # para usar el .venv como kernel de los notebooks
+notebook     # lo pide la extensión Jupyter de VS Code
+nbformat
+nbclient
